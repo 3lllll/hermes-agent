@@ -2307,7 +2307,7 @@ async def send_weixin_direct(
 ) -> Dict[str, Any]:
     """Manual-debug helper only; automated producers must enqueue instead."""
     if os.getenv("HERMES_DIRECT_SEND_ENABLED", "false").lower() not in {"1", "true", "yes"}:
-        return {"error": "Direct Weixin send is disabled; enqueue through the resident Hermes gateway."}
+        return {"ok": False, "error_category": "direct_send_disabled", "error": "Direct Weixin send is disabled; enqueue through the resident Hermes gateway."}
     account_id = str(extra.get("account_id") or get_secret("WEIXIN_ACCOUNT_ID", "")).strip()
     base_url = str(extra.get("base_url") or get_secret("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
     cdn_base_url = str(extra.get("cdn_base_url") or get_secret("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
