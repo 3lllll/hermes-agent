@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from gateway.outbound_queue import OutboundConfig, OutboundScheduler, OutboundStore
+from gateway.platforms.weixin import send_weixin_direct
 
 
 SCHEMA = """
@@ -51,6 +52,13 @@ def test_schema_requires_version_and_columns():
         path = Path(directory) / "queue.db"; sqlite3.connect(path).close()
         try: OutboundStore(config(path)).verify_schema(); assert False
         except RuntimeError as error: assert "migration" in str(error)
+
+
+def test_direct_sender_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("HERMES_DIRECT_SEND_ENABLED", raising=False)
+    result = asyncio.run(send_weixin_direct(extra={}, token=None, chat_id="test", message="test"))
+    assert result["ok"] is False
+    assert result["error_category"] == "direct_send_disabled"
 
 
 def test_canonical_id_dependency_cooldown_and_fresh_token():
