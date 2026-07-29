@@ -1,0 +1,50 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from gateway.conversation_identity import canonical_conversation_id
+from gateway.outbound_queue import OutboundConfig, OutboundStore
+
+SCHEMA = """
+CREATE TABLE conversation_send_state (conversation_id TEXT PRIMARY KEY, latest_context_token TEXT, context_token_updated_at INTEGER, last_sent_at INTEGER, next_allowed_at INTEGER, last_user_activity_at INTEGER, pending_chat_count INTEGER NOT NULL DEFAULT 0, in_flight_message_id TEXT, lease_owner TEXT, lease_expires_at INTEGER, updated_at INTEGER NOT NULL);
+CREATE TABLE outbound_messages (id INTEGER PRIMARY KEY, message_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL, message_type TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, not_before INTEGER NOT NULL, expires_at INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0, claimed_by TEXT, claimed_at INTEGER, sent_at INTEGER, last_error_code TEXT, last_error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+"""
+
+
+class WeixinConversationIdentityTests(unittest.TestCase):
+    def test_canonical_identity_contract(self):
+        for value in ("weixin:abc", "abc", " weixin:abc "):
+            self.assertEqual(canonical_conversation_id(channel="weixin", conversation_id=value), "abc")
+        self.assertEqual(canonical_conversation_id(channel="telegram", conversation_id="weixin:abc"), "weixin:abc")
+        with self.assertRaises(ValueError):
+            canonical_conversation_id(channel="weixin", conversation_id="weixin: ")
+
+    def test_prefixed_route_enqueues_bare_database_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "queue.sqlite"
+            db = sqlite3.connect(db_path); db.executescript(SCHEMA)
+            db.execute("INSERT INTO conversation_send_state (conversation_id, pending_chat_count, updated_at) VALUES ('test-id', 0, 1)")
+            db.commit(); db.close()
+            store = OutboundStore(OutboundConfig(db_path, 1000, 0, 0, 1000, 100))
+            accepted, message_ids = store.enqueue_cli_message(route_target="weixin:test-id", text="report")
+            self.assertTrue(accepted); self.assertEqual(len(message_ids), 1)
+            db = sqlite3.connect(db_path)
+            self.assertEqual(db.execute("SELECT conversation_id FROM outbound_messages").fetchone()[0], "test-id")
+            message = store.candidate()
+            self.assertTrue(store.automatic_ready(message)[0])
+            self.assertTrue(store.claim(message))
+
+    def test_missing_state_is_not_accepted_or_enqueued(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "queue.sqlite"
+            db = sqlite3.connect(db_path); db.executescript(SCHEMA); db.close()
+            store = OutboundStore(OutboundConfig(db_path, 1000, 0, 0, 1000, 100))
+            accepted, ids = store.enqueue_cli_message(route_target="weixin:test-id", text="report")
+            self.assertFalse(accepted); self.assertEqual(ids, [])
+            db = sqlite3.connect(db_path)
+            self.assertEqual(db.execute("SELECT count(*) FROM outbound_messages").fetchone()[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

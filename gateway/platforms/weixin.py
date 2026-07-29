@@ -69,6 +69,8 @@ from gateway.platforms.base import (
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 from agent.secret_scope import get_secret
+from gateway.conversation_identity import canonical_conversation_id
+from gateway.outbound_queue import OutboundConfig, OutboundScheduler, OutboundStore
 
 ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
 WEIXIN_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
@@ -1204,6 +1206,13 @@ class WeixinAdapter(BasePlatformAdapter):
             or os.getenv("WEIXIN_SEND_CHUNK_RETRY_DELAY_SECONDS", "1.0")
         )
         self._send_text_gate = asyncio.Lock()
+        # Persistent queue state is optional only for an explicit rollout
+        # disable. Invalid settings fail construction rather than silently
+        # reverting to a second sender.
+        self._outbound_config = OutboundConfig.from_env()
+        self._outbound_store = OutboundStore(self._outbound_config) if self._outbound_config else None
+        self._outbound_scheduler: Optional[OutboundScheduler] = None
+        self._outbound_task: Optional[asyncio.Task] = None
         self._rate_limit_circuit_threshold = max(
             1,
             int(
@@ -1320,7 +1329,17 @@ class WeixinAdapter(BasePlatformAdapter):
         _no_aiohttp_timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)
         self._send_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector(), timeout=_no_aiohttp_timeout)
         self._token_store.restore(self._account_id)
+        if self._outbound_store:
+            try:
+                self._outbound_store.verify_schema()
+            except Exception as exc:
+                self._set_fatal_error("weixin_outbound_schema_missing", str(exc), retryable=False)
+                logger.error("[%s] outbound scheduler cannot start: %s", self.name, exc)
+                return False
         self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
+        if self._outbound_config:
+            self._outbound_scheduler = OutboundScheduler(self, self._outbound_config)
+            self._outbound_task = asyncio.create_task(self._outbound_scheduler.run(), name="weixin-outbound")
         self._mark_connected()
         _LIVE_ADAPTERS[self._token] = self
         logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
@@ -1340,6 +1359,16 @@ class WeixinAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         _LIVE_ADAPTERS.pop(self._token, None)
         self._running = False
+        if self._outbound_scheduler:
+            self._outbound_scheduler.stop()
+        if self._outbound_task and not self._outbound_task.done():
+            self._outbound_task.cancel()
+            try:
+                await self._outbound_task
+            except asyncio.CancelledError:
+                pass
+        self._outbound_task = None
+        self._outbound_scheduler = None
         for task in self._pending_text_batch_tasks.values():
             if not task.done():
                 task.cancel()
@@ -1430,11 +1459,12 @@ class WeixinAdapter(BasePlatformAdapter):
 
     async def _process_message(self, message: Dict[str, Any]) -> None:
         assert self._poll_session is not None
-        sender_id = str(message.get("from_user_id") or "").strip()
-        if not sender_id:
+        raw_sender_id = str(message.get("from_user_id") or "").strip()
+        if not raw_sender_id:
             return
-        if sender_id == self._account_id:
+        if raw_sender_id == self._account_id:
             return
+        sender_id = canonical_conversation_id(channel="weixin", conversation_id=raw_sender_id)
 
         message_id = str(message.get("message_id") or "").strip()
         if message_id and self._dedup.is_duplicate(message_id):
@@ -1463,6 +1493,11 @@ class WeixinAdapter(BasePlatformAdapter):
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
             self._token_store.set(self._account_id, sender_id, context_token)
+        if self._outbound_store:
+            # This happens before batching/LLM work so automatic reports see
+            # user activity immediately.  The token is stored only in the
+            # protected conversation state, never in an outbound payload.
+            await asyncio.to_thread(self._outbound_store.record_inbound, sender_id, context_token or None)
         asyncio.create_task(self._maybe_fetch_typing_ticket(sender_id, context_token or None))
 
         media_paths: List[str] = []
@@ -1766,13 +1801,24 @@ class WeixinAdapter(BasePlatformAdapter):
         degraded fallback, which keeps cron-initiated push messages working
         even when no user message has refreshed the session recently.
         """
-        async with self._send_text_gate:
-            await self._send_text_chunk_locked(
-                chat_id=chat_id,
-                chunk=chunk,
-                context_token=context_token,
-                client_id=client_id,
-            )
+        chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
+        # The wait is intentionally outside the send gate.  A report must
+        # never hold the channel lock for 35 seconds and block a chat reply.
+        while True:
+            if self._outbound_store:
+                delay_ms = self._outbound_store.next_allowed_at(chat_id) - int(time.time() * 1000)
+                if delay_ms > 0:
+                    await asyncio.sleep(delay_ms / 1000)
+            async with self._send_text_gate:
+                if self._outbound_store and self._outbound_store.next_allowed_at(chat_id) > int(time.time() * 1000):
+                    continue
+                await self._send_text_chunk_locked(
+                    chat_id=chat_id,
+                    chunk=chunk,
+                    context_token=context_token,
+                    client_id=client_id,
+                )
+                return
 
     async def _send_text_chunk_locked(
         self,
@@ -1782,93 +1828,22 @@ class WeixinAdapter(BasePlatformAdapter):
         context_token: Optional[str],
         client_id: str,
     ) -> None:
-        """Send a text chunk while holding the adapter-wide outbound text gate."""
-        last_error: Optional[Exception] = None
-        retried_without_token = False
-        for attempt in range(self._send_chunk_retries + 1):
-            if self._rate_limit_cooldown_remaining() > 0:
-                raise self._rate_limit_error()
-            try:
-                resp = await _send_message(
-                    self._send_session,
-                    base_url=self._base_url,
-                    token=self._token,
-                    to=chat_id,
-                    text=chunk,
-                    context_token=context_token,
-                    client_id=client_id,
-                )
-                # Check iLink response for session-expired error
-                if resp and isinstance(resp, dict):
-                    ret = resp.get("ret")
-                    errcode = resp.get("errcode")
-                    if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
-                        is_session_expired = (
-                            ret == SESSION_EXPIRED_ERRCODE
-                            or errcode == SESSION_EXPIRED_ERRCODE
-                            or _is_stale_session_ret(ret, errcode, resp.get("errmsg"))
-                        )
-                        # Session expired — strip token and retry once
-                        if is_session_expired and not retried_without_token and context_token:
-                            retried_without_token = True
-                            context_token = None
-                            self._token_store._cache.pop(
-                                self._token_store._key(self._account_id, chat_id), None
-                            )
-                            logger.warning(
-                                "[%s] session expired for %s; retrying without context_token",
-                                self.name, _safe_id(chat_id),
-                            )
-                            continue
-                        # Rate limit (-2) — backoff and retry
-                        is_rate_limited = (
-                            ret == RATE_LIMIT_ERRCODE
-                            or errcode == RATE_LIMIT_ERRCODE
-                        )
-                        if is_rate_limited:
-                            errmsg = resp.get("errmsg") or resp.get("msg") or "rate limited"
-                            # Record the error so we raise a descriptive
-                            # RuntimeError (instead of AssertionError) if the
-                            # loop exhausts with the server still rate-limiting.
-                            last_error = RuntimeError(
-                                f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg}"
-                            )
-                            if self._record_rate_limit_event():
-                                last_error = self._rate_limit_error()
-                                break
-                            if attempt >= self._send_chunk_retries:
-                                break
-                            wait = self._send_chunk_retry_delay_seconds * 3  # 3x backoff for rate limit
-                            logger.warning(
-                                "[%s] rate limited for %s; backing off %.1fs before retry",
-                                self.name, _safe_id(chat_id), wait,
-                            )
-                            await asyncio.sleep(wait)
-                            continue
-                        errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
-                        raise RuntimeError(
-                            f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
-                        )
-                self._reset_rate_limit_circuit()
-                return
-            except Exception as exc:
-                last_error = exc
-                if attempt >= self._send_chunk_retries:
-                    break
-                wait = self._send_chunk_retry_delay_seconds * (attempt + 1)
-                logger.warning(
-                    "[%s] send chunk failed to=%s attempt=%d/%d, retrying in %.2fs: %s",
-                    self.name,
-                    _safe_id(chat_id),
-                    attempt + 1,
-                    self._send_chunk_retries + 1,
-                    wait,
-                    exc,
-                )
-                if wait > 0:
-                    await asyncio.sleep(wait)
-        assert last_error is not None
-        raise last_error
+        """One iLink text call. Retry and tokenless fallback belong to the queue."""
+        if self._rate_limit_cooldown_remaining() > 0:
+            raise self._rate_limit_error()
+        # Always re-read immediately before the actual sendmessage call.
+        if not context_token:
+            raise RuntimeError("missing context_token")
+        resp = await _send_message(self._send_session, base_url=self._base_url, token=self._token,
+            to=chat_id, text=chunk, context_token=context_token, client_id=client_id)
+        if resp and isinstance(resp, dict):
+            ret, errcode = resp.get("ret"), resp.get("errcode")
+            if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
+                errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
+                raise RuntimeError(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}")
+        self._reset_rate_limit_circuit()
+        if self._outbound_store:
+            self._outbound_store.record_sent(chat_id)
 
     async def send(
         self,
@@ -1879,6 +1854,7 @@ class WeixinAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
+        chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         context_token = self._token_store.get(self._account_id, chat_id)
         last_message_id: Optional[str] = None
 
@@ -2142,6 +2118,7 @@ class WeixinAdapter(BasePlatformAdapter):
         caption: str,
         force_file_attachment: bool = False,
     ) -> str:
+        chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         assert self._send_session is not None and self._token is not None
         plaintext = Path(path).read_bytes()
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
@@ -2180,7 +2157,6 @@ class WeixinAdapter(BasePlatformAdapter):
             ciphertext=ciphertext,
             upload_url=upload_url,
         )
-        context_token = self._token_store.get(self._account_id, chat_id)
         # The iLink API expects aes_key as base64(hex_string), not base64(raw_bytes).
         # Sending base64(raw_bytes) causes images to show as grey boxes on the
         # receiver side because the decryption key doesn't match.
@@ -2202,22 +2178,10 @@ class WeixinAdapter(BasePlatformAdapter):
         last_message_id = None
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-            await _send_message(
-                self._send_session,
-                base_url=self._base_url,
-                token=self._token,
-                to=chat_id,
-                text=self.format_message(caption),
-                context_token=context_token,
-                client_id=last_message_id,
-            )
+            await self._send_text_chunk(chat_id=chat_id, chunk=self.format_message(caption), context_token=None, client_id=last_message_id)
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-        await _api_post(
-            self._send_session,
-            base_url=self._base_url,
-            endpoint=EP_SEND_MESSAGE,
-            payload={
+        await self._send_media_payload(chat_id, last_message_id, {
                 "msg": {
                     "from_user_id": "",
                     "to_user_id": chat_id,
@@ -2225,13 +2189,34 @@ class WeixinAdapter(BasePlatformAdapter):
                     "message_type": MSG_TYPE_BOT,
                     "message_state": MSG_STATE_FINISH,
                     "item_list": [media_item],
-                    **({"context_token": context_token} if context_token else {}),
                 }
-            },
-            token=self._token,
-            timeout_ms=API_TIMEOUT_MS,
-        )
+            })
         return last_message_id
+
+    async def _send_media_payload(self, chat_id: str, client_id: str, payload: Dict[str, Any]) -> None:
+        """Send exactly one media message under the same no-sleep gate as text."""
+        chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
+        while True:
+            if self._outbound_store:
+                delay_ms = self._outbound_store.next_allowed_at(chat_id) - int(time.time() * 1000)
+                if delay_ms > 0:
+                    await asyncio.sleep(delay_ms / 1000)
+            async with self._send_text_gate:
+                if self._outbound_store and self._outbound_store.next_allowed_at(chat_id) > int(time.time() * 1000):
+                    continue
+                context_token = self._token_store.get(self._account_id, chat_id)
+                if not context_token:
+                    raise RuntimeError("missing context_token")
+                payload = dict(payload)
+                payload["msg"] = dict(payload["msg"])
+                payload["msg"]["context_token"] = context_token
+                response = await _api_post(self._send_session, base_url=self._base_url, endpoint=EP_SEND_MESSAGE,
+                    payload=payload, token=self._token, timeout_ms=API_TIMEOUT_MS)
+                if response and isinstance(response, dict) and (response.get("ret") not in {None, 0} or response.get("errcode") not in {None, 0}):
+                    raise RuntimeError(f"iLink sendmessage error: ret={response.get('ret')} errcode={response.get('errcode')}")
+                if self._outbound_store:
+                    self._outbound_store.record_sent(chat_id)
+                return
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
@@ -2320,11 +2305,9 @@ async def send_weixin_direct(
     message: str,
     media_files: Optional[List[Tuple[str, bool]]] = None,
 ) -> Dict[str, Any]:
-    """
-    One-shot send helper for ``send_message`` and cron delivery.
-
-    This bypasses the long-poll adapter lifecycle and uses the raw API directly.
-    """
+    """Manual-debug helper only; automated producers must enqueue instead."""
+    if os.getenv("HERMES_DIRECT_SEND_ENABLED", "false").lower() not in {"1", "true", "yes"}:
+        return {"error": "Direct Weixin send is disabled; enqueue through the resident Hermes gateway."}
     account_id = str(extra.get("account_id") or get_secret("WEIXIN_ACCOUNT_ID", "")).strip()
     base_url = str(extra.get("base_url") or get_secret("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
     cdn_base_url = str(extra.get("cdn_base_url") or get_secret("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
