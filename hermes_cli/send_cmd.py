@@ -27,6 +27,7 @@ Design notes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -36,6 +37,43 @@ from typing import Optional
 _USAGE_EXIT = 2
 _FAILURE_EXIT = 1
 _SUCCESS_EXIT = 0
+
+
+def _emit_weixin_queue_result(*, target: str, message: str, json_mode: bool, quiet: bool) -> int:
+    """Queue Weixin through the resident gateway; never create another adapter."""
+    from gateway.conversation_identity import canonical_conversation_id
+    from gateway.outbound_queue import OutboundConfig, OutboundStore
+
+    conversation_id = ""
+    try:
+        conversation_id = canonical_conversation_id(channel="weixin", target=target)
+        config = OutboundConfig.from_env()
+        if not config:
+            raise RuntimeError("Weixin outbound queue is not configured")
+        store = OutboundStore(config)
+        store.verify_schema()
+        accepted, message_ids = store.enqueue_cli_message(route_target=target, text=message)
+    except Exception as exc:
+        accepted, message_ids = False, []
+        error_category, detail = "configuration_missing", str(exc)
+    else:
+        error_category, detail = "missing_conversation_state", "missing conversation state"
+
+    payload = {
+        "ok": bool(accepted),
+        "status": "accepted" if accepted else "blocked",
+        "error_category": None if accepted else error_category,
+        "conversation_id": hashlib.sha256(conversation_id.encode()).hexdigest()[:12] if conversation_id else None,
+        "accepted": bool(accepted),
+        "message_ids": message_ids,
+    }
+    if not accepted:
+        payload["error"] = detail
+    if json_mode:
+        print(json.dumps(payload))
+    elif not quiet:
+        print("accepted" if accepted else f"hermes send: {error_category}", file=sys.stdout if accepted else sys.stderr)
+    return _SUCCESS_EXIT if accepted else _FAILURE_EXIT
 
 
 def _read_message_body(
@@ -340,6 +378,16 @@ def cmd_send(args: argparse.Namespace) -> None:
     subject = getattr(args, "subject", None)
     if subject:
         message = f"{subject}\n\n{message.lstrip()}"
+
+    # Weixin relies on the one running gateway for its current context token.
+    # The CLI route remains ``weixin:<ID>``, while the queue stores bare ID.
+    if target.startswith("weixin:"):
+        sys.exit(_emit_weixin_queue_result(
+            target=target,
+            message=message,
+            json_mode=getattr(args, "json", False),
+            quiet=getattr(args, "quiet", False),
+        ))
 
     # Import lazily so `hermes send --help` stays fast and does not pull in
     # the full tool registry / gateway config stack.
