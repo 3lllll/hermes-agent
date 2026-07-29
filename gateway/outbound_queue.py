@@ -24,11 +24,29 @@ logger = logging.getLogger(__name__)
 
 AUTOMATIC_SOURCES = {"scheduled_report", "status_notification", "critical_alert"}
 TERMINAL = {"sent", "expired", "delivery_unknown", "permanent_failed", "cancelled"}
+OUTBOUND_SCHEMA_VERSION = 4
+REQUIRED_OUTBOUND_COLUMNS = {
+    "message_id", "conversation_id", "message_type", "source", "priority",
+    "payload_json", "depends_on_message_id", "status", "not_before", "expires_at",
+    "attempt_count", "claimed_by", "claimed_at", "lease_expires_at", "sent_at",
+    "last_attempt_at", "delivery_unknown_at", "last_error_code", "last_error_message",
+    "error_category", "created_at", "updated_at",
+}
 legacy_conversation_id_fallback_total = 0
 
 
 def _now() -> int:
     return int(time.time() * 1000)
+
+
+def _iso(value: Any) -> Optional[str]:
+    """Format queue millisecond timestamps for the external CLI contract."""
+    if value is None:
+        return None
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(value) / 1000)) + f".{int(value) % 1000:03d}Z"
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _hash(value: str) -> str:
@@ -89,9 +107,49 @@ class OutboundStore:
     def verify_schema(self) -> None:
         with self._db() as db:
             existing = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        missing = {"outbound_messages", "conversation_send_state"} - existing
+            columns = {row[1] for row in db.execute("PRAGMA table_info(outbound_messages)")} if "outbound_messages" in existing else set()
+            version = db.execute("SELECT MAX(version) FROM hermes_schema_migrations").fetchone()[0] if "hermes_schema_migrations" in existing else 0
+        missing = {"outbound_messages", "conversation_send_state", "hermes_schema_migrations"} - existing
         if missing:
             raise RuntimeError("outbound queue migration missing: " + ", ".join(sorted(missing)))
+        missing_columns = REQUIRED_OUTBOUND_COLUMNS - columns
+        if missing_columns:
+            raise RuntimeError("outbound queue schema missing columns: " + ", ".join(sorted(missing_columns)))
+        if int(version or 0) < OUTBOUND_SCHEMA_VERSION:
+            raise RuntimeError(f"outbound queue schema version {version or 0} is below required {OUTBOUND_SCHEMA_VERSION}")
+
+    def delivery_status(self, message_id: str) -> Optional[Dict[str, Any]]:
+        """Return the public, read-only state of one outbound message.
+
+        This is deliberately the only long-lived status contract exposed to
+        producers.  Consumers must not read the gateway SQLite database
+        directly: it contains context state and queue implementation details.
+        """
+        with self._db() as db:
+            row = db.execute("""SELECT message_id, conversation_id, status,
+                attempt_count, created_at, claimed_at, sent_at,
+                last_error_code FROM outbound_messages WHERE message_id=?""",
+                (message_id,)).fetchone()
+        if not row:
+            return None
+        raw_status = str(row["status"])
+        status = {
+            "sent": "delivered",
+            "permanent_failed": "failed",
+            "delivery_unknown": "blocked",
+            "retry_wait": "retryable",
+            "preflight": "waiting_for_idle",
+        }.get(raw_status, raw_status)
+        return {
+            "message_id": row["message_id"],
+            "conversation_id": _hash(self._conversation_id(row["conversation_id"])),
+            "status": status,
+            "attempt_count": int(row["attempt_count"] or 0),
+            "accepted_at": _iso(row["created_at"]),
+            "sending_at": _iso(row["claimed_at"]),
+            "delivered_at": _iso(row["sent_at"]) if status == "delivered" else None,
+            "error_category": row["last_error_code"],
+        }
 
     @staticmethod
     def _conversation_id(value: str) -> str:
@@ -146,16 +204,16 @@ class OutboundStore:
     def next_allowed_at(self, conversation_id: str) -> int:
         with self._db() as db:
             row = self._state_row(db, conversation_id)
-        return int(row[0] or 0) if row else 0
+        return int(row["next_allowed_at"] or 0) if row else 0
 
     def recover(self) -> None:
         now = _now()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE conversation_send_state SET lease_owner=NULL, lease_expires_at=NULL, updated_at=? WHERE lease_expires_at IS NOT NULL AND lease_expires_at < ?", (now, now))
-            db.execute("""UPDATE outbound_messages SET status='delivery_unknown', last_error_code='restart_unknown_delivery',
-                last_error_message='gateway restarted after send began', updated_at=?
-                WHERE status='sending' AND claimed_at < ?""", (now, now - 120000))
+            db.execute("""UPDATE outbound_messages SET status='delivery_unknown', delivery_unknown_at=?,
+                last_error_code='restart_unknown_delivery', last_error_message='gateway restarted after send began', updated_at=?
+                WHERE status='sending' AND COALESCE(lease_expires_at, claimed_at + 120000) < ?""", (now, now, now))
             db.execute("UPDATE outbound_messages SET status='preflight', updated_at=? WHERE status='preflight' AND not_before < ?", (now, now))
             db.execute("COMMIT")
 
@@ -174,7 +232,7 @@ class OutboundStore:
         return message
 
     def dependency_sent(self, message: Dict[str, Any]) -> bool:
-        dependency = json.loads(message["payload_json"]).get("depends_on")
+        dependency = message.get("depends_on_message_id") or json.loads(message["payload_json"]).get("depends_on")
         if not dependency:
             return True
         with self._db() as db:
@@ -215,7 +273,7 @@ class OutboundStore:
                 WHERE conversation_id=? AND (lease_owner IS NULL OR lease_expires_at < ? OR lease_owner=?)""", (self.owner, now + self.config.lease_ms, message["message_id"], now, conversation_id, now, self.owner)).rowcount
             claimed = 0
             if lease:
-                claimed = db.execute("UPDATE outbound_messages SET status='sending', claimed_by=?, claimed_at=?, updated_at=? WHERE message_id=? AND status IN ('queued','preflight','retry_wait','waiting_for_idle')", (self.owner, now, now, message["message_id"])).rowcount
+                claimed = db.execute("UPDATE outbound_messages SET status='sending', claimed_by=?, claimed_at=?, lease_expires_at=?, last_attempt_at=?, updated_at=? WHERE message_id=? AND status IN ('queued','preflight','retry_wait','waiting_for_idle')", (self.owner, now, now + self.config.lease_ms, now, now, message["message_id"])).rowcount
             db.execute("COMMIT")
         return bool(claimed)
 
@@ -224,13 +282,14 @@ class OutboundStore:
         conversation_id = self._conversation_id(message["conversation_id"])
         with self._db() as db:
             db.execute("UPDATE conversation_send_state SET lease_owner=NULL, lease_expires_at=NULL, in_flight_message_id=NULL, updated_at=? WHERE conversation_id=? AND lease_owner=?", (now, conversation_id, self.owner))
+            db.execute("UPDATE outbound_messages SET lease_expires_at=NULL, updated_at=? WHERE message_id=? AND claimed_by=?", (now, message["message_id"], self.owner))
 
     def success(self, message: Dict[str, Any]) -> None:
         now = _now()
         conversation_id = self._conversation_id(message["conversation_id"])
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE outbound_messages SET status='sent', sent_at=?, last_error_code=NULL, last_error_message=NULL, updated_at=? WHERE message_id=?", (now, now, message["message_id"]))
+            db.execute("UPDATE outbound_messages SET status='sent', sent_at=?, lease_expires_at=NULL, last_error_code=NULL, last_error_message=NULL, error_category=NULL, updated_at=? WHERE message_id=?", (now, now, message["message_id"]))
             self._state(db, conversation_id, now)
             db.execute("UPDATE conversation_send_state SET last_sent_at=?, next_allowed_at=?, updated_at=? WHERE conversation_id=?", (now, now + self.config.cooldown_ms, now, conversation_id))
             db.execute("COMMIT")
@@ -245,7 +304,7 @@ class OutboundStore:
             delays = [35000, 60000, 120000, 300000, 900000]
             status, retry_at = "retry_wait", now + delays[min(attempts - 1, len(delays) - 1)] + int((uuid.uuid4().int % 3500))
         with self._db() as db:
-            db.execute("UPDATE outbound_messages SET status=?, not_before=?, attempt_count=?, last_error_code=?, last_error_message=?, updated_at=? WHERE message_id=?", (status, retry_at, attempts, code, detail[:500], now, message["message_id"]))
+            db.execute("UPDATE outbound_messages SET status=?, not_before=?, attempt_count=?, lease_expires_at=NULL, delivery_unknown_at=CASE WHEN ?='delivery_unknown' THEN ? ELSE delivery_unknown_at END, last_error_code=?, error_category=?, last_error_message=?, updated_at=? WHERE message_id=?", (status, retry_at, attempts, status, now, code, code, detail[:500], now, message["message_id"]))
 
     def enqueue_cli_message(self, *, route_target: str, text: str) -> tuple[bool, list[str]]:
         """Accept a CLI Weixin message into the resident gateway queue.
@@ -273,13 +332,13 @@ class OutboundStore:
                 if not self._state_row(db, conversation_id):
                     db.execute("ROLLBACK")
                     return False, []
-                db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, status, not_before, created_at, updated_at)
-                    VALUES (?, ?, 'scheduled_report_text', 'scheduled_report', 20, ?, 'queued', ?, ?, ?)""",
+                db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, depends_on_message_id, status, not_before, created_at, updated_at)
+                    VALUES (?, ?, 'scheduled_report_text', 'scheduled_report', 20, ?, NULL, 'queued', ?, ?, ?)""",
                     (message_id, conversation_id, json.dumps({"kind": "text", "text": body}), now, now, now))
                 if media_path:
-                    db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, status, not_before, created_at, updated_at)
-                        VALUES (?, ?, 'scheduled_report_media', 'scheduled_report', 20, ?, 'queued', ?, ?, ?)""",
-                        (message_ids[1], conversation_id, json.dumps({"kind": "media", "path": media_path, "depends_on": message_id}), now, now, now))
+                    db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, depends_on_message_id, status, not_before, created_at, updated_at)
+                        VALUES (?, ?, 'scheduled_report_media', 'scheduled_report', 20, ?, ?, 'queued', ?, ?, ?)""",
+                        (message_ids[1], conversation_id, json.dumps({"kind": "media", "path": media_path, "depends_on": message_id}), message_id, now, now, now))
                 db.execute("COMMIT")
             except Exception:
                 if db.in_transaction:
