@@ -45,6 +45,24 @@ class WeixinConversationIdentityTests(unittest.TestCase):
             db = sqlite3.connect(db_path)
             self.assertEqual(db.execute("SELECT count(*) FROM outbound_messages").fetchone()[0], 0)
 
+    def test_delivery_status_is_redacted_and_maps_terminal_states(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "queue.sqlite"
+            db = sqlite3.connect(db_path); db.executescript(SCHEMA)
+            db.execute("""INSERT INTO outbound_messages
+                (message_id, conversation_id, message_type, source, priority,
+                 payload_json, status, not_before, attempt_count, created_at,
+                 claimed_at, sent_at, updated_at)
+                VALUES ('msg-1', 'test-id', 'scheduled_report_text',
+                 'scheduled_report', 20, '{}', 'sent', 1, 1, 2, 3, 4, 4)""")
+            db.commit(); db.close()
+            store = OutboundStore(OutboundConfig(db_path, 1000, 0, 0, 1000, 100))
+            status = store.delivery_status("msg-1")
+            self.assertEqual(status["status"], "delivered")
+            self.assertEqual(status["delivered_at"], "1970-01-01T00:00:00.004Z")
+            self.assertNotEqual(status["conversation_id"], "test-id")
+            self.assertIsNone(store.delivery_status("missing"))
+
 
 if __name__ == "__main__":
     unittest.main()

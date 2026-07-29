@@ -31,6 +31,16 @@ def _now() -> int:
     return int(time.time() * 1000)
 
 
+def _iso(value: Any) -> Optional[str]:
+    """Format queue millisecond timestamps for the external CLI contract."""
+    if value is None:
+        return None
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(value) / 1000)) + f".{int(value) % 1000:03d}Z"
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _hash(value: str) -> str:
     return sha256(value.encode()).hexdigest()[:12]
 
@@ -92,6 +102,39 @@ class OutboundStore:
         missing = {"outbound_messages", "conversation_send_state"} - existing
         if missing:
             raise RuntimeError("outbound queue migration missing: " + ", ".join(sorted(missing)))
+
+    def delivery_status(self, message_id: str) -> Optional[Dict[str, Any]]:
+        """Return the public, read-only state of one outbound message.
+
+        This is deliberately the only long-lived status contract exposed to
+        producers.  Consumers must not read the gateway SQLite database
+        directly: it contains context state and queue implementation details.
+        """
+        with self._db() as db:
+            row = db.execute("""SELECT message_id, conversation_id, status,
+                attempt_count, created_at, claimed_at, sent_at,
+                last_error_code FROM outbound_messages WHERE message_id=?""",
+                (message_id,)).fetchone()
+        if not row:
+            return None
+        raw_status = str(row["status"])
+        status = {
+            "sent": "delivered",
+            "permanent_failed": "failed",
+            "delivery_unknown": "blocked",
+            "retry_wait": "retryable",
+            "preflight": "waiting_for_idle",
+        }.get(raw_status, raw_status)
+        return {
+            "message_id": row["message_id"],
+            "conversation_id": _hash(self._conversation_id(row["conversation_id"])),
+            "status": status,
+            "attempt_count": int(row["attempt_count"] or 0),
+            "accepted_at": _iso(row["created_at"]),
+            "sending_at": _iso(row["claimed_at"]),
+            "delivered_at": _iso(row["sent_at"]) if status == "delivered" else None,
+            "error_category": row["last_error_code"],
+        }
 
     @staticmethod
     def _conversation_id(value: str) -> str:
