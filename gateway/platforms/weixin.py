@@ -1491,13 +1491,15 @@ class WeixinAdapter(BasePlatformAdapter):
             return
 
         context_token = str(message.get("context_token") or "").strip()
-        if context_token:
-            self._token_store.set(self._account_id, sender_id, context_token)
         if self._outbound_store:
             # This happens before batching/LLM work so automatic reports see
             # user activity immediately.  The token is stored only in the
             # protected conversation state, never in an outbound payload.
-            await asyncio.to_thread(self._outbound_store.record_inbound, sender_id, context_token or None)
+            await asyncio.to_thread(self._outbound_store.context.record_inbound, sender_id, context_token or None)
+        elif context_token:
+            # Compatibility path only: with the durable queue enabled, SQLite
+            # is the single source of truth for contact-level context.
+            self._token_store.set(self._account_id, sender_id, context_token)
         asyncio.create_task(self._maybe_fetch_typing_ticket(sender_id, context_token or None))
 
         media_paths: List[str] = []
@@ -1834,16 +1836,7 @@ class WeixinAdapter(BasePlatformAdapter):
         """One iLink text call. Retry and tokenless fallback belong to the queue."""
         if self._rate_limit_cooldown_remaining() > 0:
             raise self._rate_limit_error()
-        # Queued sends read SQLite only after owning the send gate.  This also
-        # records the exact generation that reaches iLink.
-        if outbound_message_id:
-            if not self._outbound_store:
-                raise RuntimeError("queued outbound send requires outbound store")
-            context_token = self._outbound_store.context_token_for_attempt(chat_id, outbound_message_id)
-        elif context_token is None:
-            # Interactive replies retain the adapter cache, but only read it
-            # inside the gate to avoid a stale pre-gate token.
-            context_token = self._token_store.get(self._account_id, chat_id)
+        context_token = self._context_token_for_send(chat_id, outbound_message_id, context_token)
         if not context_token:
             raise RuntimeError("missing context_token")
         resp = await _send_message(self._send_session, base_url=self._base_url, token=self._token,
@@ -1856,6 +1849,24 @@ class WeixinAdapter(BasePlatformAdapter):
         self._reset_rate_limit_circuit()
         if self._outbound_store:
             self._outbound_store.record_sent(chat_id)
+
+    def _context_token_for_send(
+        self,
+        chat_id: str,
+        outbound_message_id: Optional[str] = None,
+        fallback_token: Optional[str] = None,
+    ) -> Optional[str]:
+        """Single token source for every outbound iLink payload.
+
+        Queue-enabled adapters always use durable conversation state.  A
+        queued send also records its exact generation before the iLink call.
+        The legacy in-memory cache remains only for queue-disabled adapters.
+        """
+        if self._outbound_store:
+            if outbound_message_id:
+                return self._outbound_store.context_token_for_attempt(chat_id, outbound_message_id)
+            return self._outbound_store.latest_context_token(chat_id)
+        return fallback_token if fallback_token is not None else self._token_store.get(self._account_id, chat_id)
 
     async def send(
         self,
@@ -1946,7 +1957,7 @@ class WeixinAdapter(BasePlatformAdapter):
             return None
         # Ticket expired or never fetched — refresh via getConfig.
         # Use the most recent context_token for this peer if available.
-        context_token = self._token_store.get(self._account_id, chat_id)
+        context_token = self._context_token_for_send(chat_id)
         try:
             response = await _get_config(
                 self._send_session,
@@ -2222,12 +2233,7 @@ class WeixinAdapter(BasePlatformAdapter):
             async with self._send_text_gate:
                 if self._outbound_store and self._outbound_store.next_allowed_at(chat_id) > int(time.time() * 1000):
                     continue
-                if outbound_message_id:
-                    if not self._outbound_store:
-                        raise RuntimeError("queued outbound send requires outbound store")
-                    context_token = self._outbound_store.context_token_for_attempt(chat_id, outbound_message_id)
-                else:
-                    context_token = self._token_store.get(self._account_id, chat_id)
+                context_token = self._context_token_for_send(chat_id, outbound_message_id)
                 if not context_token:
                     raise RuntimeError("missing context_token")
                 payload = dict(payload)

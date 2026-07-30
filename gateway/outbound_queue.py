@@ -23,14 +23,14 @@ from gateway.conversation_identity import canonical_conversation_id, legacy_weix
 logger = logging.getLogger(__name__)
 
 AUTOMATIC_SOURCES = {"scheduled_report", "status_notification", "critical_alert"}
-TERMINAL = {"sent", "expired", "delivery_unknown", "permanent_failed", "cancelled"}
-OUTBOUND_SCHEMA_VERSION = 5
+TERMINAL = {"sent", "expired", "delivery_unknown", "failed", "permanent_failed", "cancelled"}
+OUTBOUND_SCHEMA_VERSION = 6
 REQUIRED_OUTBOUND_COLUMNS = {
     "message_id", "conversation_id", "message_type", "source", "priority",
     "payload_json", "depends_on_message_id", "status", "not_before", "expires_at",
     "attempt_count", "claimed_by", "claimed_at", "lease_expires_at", "sent_at",
     "last_attempt_at", "delivery_unknown_at", "last_error_code", "last_error_message",
-    "error_category", "attempt_context_generation", "required_context_generation",
+    "error_category", "defer_reason", "attempt_context_generation", "required_context_generation",
     "created_at", "updated_at",
 }
 REQUIRED_STATE_COLUMNS = {
@@ -100,10 +100,64 @@ class OutboundConfig:
         )
 
 
+@dataclass(frozen=True)
+class ContextSnapshot:
+    token: Optional[str]
+    generation: int
+
+
+class WeixinContextStore:
+    """Contact-level context only; it never changes outbound message state."""
+
+    def __init__(self, config: OutboundConfig):
+        self.config = config
+
+    def _db(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.config.db_path), timeout=5, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout = 5000")
+        return db
+
+    @staticmethod
+    def _conversation_id(value: str) -> str:
+        return canonical_conversation_id(channel="weixin", conversation_id=value)
+
+    def _row(self, db: sqlite3.Connection, conversation_id: str) -> Optional[sqlite3.Row]:
+        return db.execute("SELECT * FROM conversation_send_state WHERE conversation_id=?", (self._conversation_id(conversation_id),)).fetchone()
+
+    def snapshot(self, conversation_id: str, *, db: Optional[sqlite3.Connection] = None) -> Optional[ContextSnapshot]:
+        if db is None:
+            with self._db() as owned_db:
+                return self.snapshot(conversation_id, db=owned_db)
+        row = self._row(db, conversation_id)
+        if not row:
+            return None
+        return ContextSnapshot(str(row["latest_context_token"] or "") or None, int(row["context_generation"] or 0))
+
+    def record_inbound(self, conversation_id: str, token: Optional[str]) -> None:
+        conversation_id = self._conversation_id(conversation_id)
+        now = _now()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO conversation_send_state (conversation_id, pending_chat_count, updated_at) VALUES (?, 0, ?)", (conversation_id, now))
+            db.execute("""UPDATE conversation_send_state SET last_user_activity_at=?,
+                latest_context_token=COALESCE(?, latest_context_token),
+                context_generation=CASE WHEN ? IS NULL OR ?='' THEN context_generation ELSE context_generation + 1 END,
+                context_token_updated_at=CASE WHEN ? IS NULL OR ?='' THEN context_token_updated_at ELSE ? END,
+                updated_at=? WHERE conversation_id=?""",
+                (now, token, token, token, token, token, now, now, conversation_id))
+            db.execute("COMMIT")
+
+    def has_newer_generation(self, conversation_id: str, generation: int) -> bool:
+        snapshot = self.snapshot(conversation_id)
+        return bool(snapshot and snapshot.generation > generation)
+
+
 class OutboundStore:
     def __init__(self, config: OutboundConfig):
         self.config = config
         self.owner = f"gateway-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.context = WeixinContextStore(config)
 
     def _db(self) -> sqlite3.Connection:
         db = sqlite3.connect(str(self.config.db_path), timeout=5, isolation_level=None)
@@ -139,20 +193,19 @@ class OutboundStore:
         with self._db() as db:
             row = db.execute("""SELECT message_id, conversation_id, status,
                 attempt_count, created_at, claimed_at, sent_at,
-                last_error_code FROM outbound_messages WHERE message_id=?""",
+                last_error_code, defer_reason FROM outbound_messages WHERE message_id=?""",
                 (message_id,)).fetchone()
         if not row:
             return None
         raw_status = str(row["status"])
         status = {
             "sent": "delivered",
-            "permanent_failed": "failed",
+            "permanent_failed": "failed",  # legacy rows
+            "failed": "failed",
             "delivery_unknown": "blocked",
-            "retry_wait": "retryable",
-            "preflight": "waiting_for_idle",
-            "waiting_for_context": "waiting_for_context",
-            "waiting_for_idle": "waiting_for_idle",
-            "channel_backoff": "channel_backoff",
+            "queued": "waiting",
+            "deferred": "waiting",
+            "retry_wait": "waiting",
         }.get(raw_status, raw_status)
         return {
             "message_id": row["message_id"],
@@ -162,7 +215,7 @@ class OutboundStore:
             "accepted_at": _iso(row["created_at"]),
             "sending_at": _iso(row["claimed_at"]),
             "delivered_at": _iso(row["sent_at"]) if status == "delivered" else None,
-            "error_category": row["last_error_code"],
+            "error_category": row["defer_reason"] or row["last_error_code"],
         }
 
     @staticmethod
@@ -194,32 +247,10 @@ class OutboundStore:
         conversation_id = self._conversation_id(conversation_id)
         db.execute("INSERT OR IGNORE INTO conversation_send_state (conversation_id, pending_chat_count, updated_at) VALUES (?, 0, ?)", (conversation_id, now))
 
-    def record_inbound(self, conversation_id: str, token: Optional[str]) -> None:
-        conversation_id = self._conversation_id(conversation_id)
-        now = _now()
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self._state(db, conversation_id, now)
-            # An inbound iLink context token is a new authority epoch.  Keep
-            # the token and its generation in one transaction so a queued send
-            # can never combine a token from one epoch with another epoch's
-            # bookkeeping.
-            db.execute("""UPDATE conversation_send_state SET last_user_activity_at=?,
-                latest_context_token=COALESCE(?, latest_context_token),
-                context_generation=CASE WHEN ? IS NULL OR ?='' THEN context_generation ELSE context_generation + 1 END,
-                context_token_updated_at=CASE WHEN ? IS NULL OR ?='' THEN context_token_updated_at ELSE ? END,
-                updated_at=? WHERE conversation_id=?""",
-                (now, token, token, token, token, token, now, now, conversation_id))
-            state = self._state_row(db, conversation_id)
-            generation = int(state["context_generation"] or 0) if state else 0
-            # A prepare failure is safe to retry only after a newer context
-            # snapshot exists; it must still pass the idle gate before send.
-            db.execute("""UPDATE outbound_messages
-                SET status='waiting_for_idle', not_before=?, updated_at=?
-                WHERE conversation_id=? AND status='waiting_for_context'
-                  AND COALESCE(required_context_generation, 0) <= ?""",
-                (now, now, conversation_id, generation))
-            db.execute("COMMIT")
+    def latest_context_token(self, conversation_id: str) -> Optional[str]:
+        """Return the durable current token for a non-queued adapter send."""
+        snapshot = self.context.snapshot(conversation_id)
+        return snapshot.token if snapshot else None
 
     def context_token_for_attempt(self, conversation_id: str, message_id: str) -> Optional[str]:
         """Read the latest token and record its generation for this send.
@@ -230,10 +261,12 @@ class OutboundStore:
         conversation_id = self._conversation_id(conversation_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._state(db, conversation_id, _now())
-            row = self._state_row(db, conversation_id)
-            token = str(row["latest_context_token"] or "") or None
-            generation = int(row["context_generation"] or 0)
+            snapshot = self.context.snapshot(conversation_id, db=db)
+            if not snapshot:
+                db.execute("ROLLBACK")
+                return None
+            token = snapshot.token
+            generation = snapshot.generation
             updated = db.execute("""UPDATE outbound_messages
                 SET attempt_context_generation=?, updated_at=?
                 WHERE message_id=? AND status='sending' AND claimed_by=?""",
@@ -266,18 +299,19 @@ class OutboundStore:
             db.execute("""UPDATE outbound_messages SET status='delivery_unknown', delivery_unknown_at=?,
                 last_error_code='restart_unknown_delivery', last_error_message='gateway restarted after send began', updated_at=?
                 WHERE status='sending' AND COALESCE(lease_expires_at, claimed_at + 120000) < ?""", (now, now, now))
-            db.execute("UPDATE outbound_messages SET status='preflight', updated_at=? WHERE status='preflight' AND not_before < ?", (now, now))
             db.execute("COMMIT")
 
     def candidate(self) -> Optional[Dict[str, Any]]:
         now = _now()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE outbound_messages SET status='expired', updated_at=? WHERE status NOT IN ('sent','expired','delivery_unknown','permanent_failed','cancelled') AND expires_at IS NOT NULL AND expires_at <= ?", (now, now))
+            db.execute("UPDATE outbound_messages SET status='expired', updated_at=? WHERE status NOT IN ('sent','expired','delivery_unknown','failed','permanent_failed','cancelled') AND expires_at IS NOT NULL AND expires_at <= ?", (now, now))
             row = db.execute("""SELECT m.* FROM outbound_messages AS m
                 LEFT JOIN conversation_send_state AS s ON s.conversation_id=m.conversation_id
-                WHERE m.status IN ('queued','waiting_for_idle','preflight','retry_wait','waiting_for_context')
+                WHERE m.status IN ('queued','deferred','retry_wait')
                   AND COALESCE(m.required_context_generation, 0) <= COALESCE(s.context_generation, 0)
+                  AND (m.status != 'deferred' OR COALESCE(m.defer_reason, '') != 'waiting_for_context'
+                       OR COALESCE(s.context_generation, 0) >= COALESCE(m.required_context_generation, 1))
                   AND m.not_before <= ? ORDER BY m.priority DESC, m.created_at ASC LIMIT 1""", (now,)).fetchone()
             db.execute("COMMIT")
         if not row:
@@ -299,7 +333,7 @@ class OutboundStore:
         conversation_id = self._conversation_id(message["conversation_id"])
         with self._db() as db:
             state = self._state_row(db, conversation_id)
-            pending_chat = db.execute("SELECT 1 FROM outbound_messages WHERE conversation_id IN (?, ?) AND priority >= 100 AND status IN ('queued','retry_wait','preflight','sending') LIMIT 1", (conversation_id, legacy_weixin_conversation_id(conversation_id))).fetchone()
+            pending_chat = db.execute("SELECT 1 FROM outbound_messages WHERE conversation_id IN (?, ?) AND priority >= 100 AND status IN ('queued','deferred','retry_wait','sending') LIMIT 1", (conversation_id, legacy_weixin_conversation_id(conversation_id))).fetchone()
         if not state:
             return False, now + self.config.idle_window_ms, "missing_conversation_state"
         activity = int(state["last_user_activity_at"] or 0)
@@ -316,7 +350,9 @@ class OutboundStore:
     def transition(self, message_id: str, status: str, not_before: Optional[int] = None, reason: Optional[str] = None) -> None:
         now = _now()
         with self._db() as db:
-            db.execute("UPDATE outbound_messages SET status=?, not_before=COALESCE(?, not_before), last_error_code=?, updated_at=? WHERE message_id=?", (status, not_before, reason, now, message_id))
+            db.execute("""UPDATE outbound_messages SET status=?, not_before=COALESCE(?, not_before),
+                defer_reason=CASE WHEN ?='deferred' THEN ? ELSE NULL END,
+                last_error_code=?, updated_at=? WHERE message_id=?""", (status, not_before, status, reason, reason, now, message_id))
 
     def claim(self, message: Dict[str, Any]) -> bool:
         now = _now()
@@ -329,7 +365,7 @@ class OutboundStore:
             claimed = 0
             if lease:
                 claimed = db.execute("""UPDATE outbound_messages SET status='sending', claimed_by=?, claimed_at=?, lease_expires_at=?, last_attempt_at=?, updated_at=?
-                    WHERE message_id=? AND status IN ('queued','preflight','retry_wait','waiting_for_idle','waiting_for_context')
+                    WHERE message_id=? AND status IN ('queued','deferred','retry_wait')
                       AND COALESCE(required_context_generation, 0) <= COALESCE((SELECT context_generation FROM conversation_send_state WHERE conversation_id=?), 0)""",
                     (self.owner, now, now + self.config.lease_ms, now, now, message["message_id"], conversation_id)).rowcount
             db.execute("COMMIT")
@@ -347,7 +383,7 @@ class OutboundStore:
         conversation_id = self._conversation_id(message["conversation_id"])
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE outbound_messages SET status='sent', sent_at=?, lease_expires_at=NULL, last_error_code=NULL, last_error_message=NULL, error_category=NULL, updated_at=? WHERE message_id=?", (now, now, message["message_id"]))
+            db.execute("UPDATE outbound_messages SET status='sent', sent_at=?, lease_expires_at=NULL, defer_reason=NULL, last_error_code=NULL, last_error_message=NULL, error_category=NULL, updated_at=? WHERE message_id=?", (now, now, message["message_id"]))
             self._state(db, conversation_id, now)
             db.execute("UPDATE conversation_send_state SET last_sent_at=?, next_allowed_at=?, updated_at=? WHERE conversation_id=?", (now, now + self.config.cooldown_ms, now, conversation_id))
             db.execute("COMMIT")
@@ -355,17 +391,18 @@ class OutboundStore:
     def failure(self, message: Dict[str, Any], code: str, detail: str) -> str:
         now = _now(); attempts = int(message["attempt_count"]) + 1
         required_generation: Optional[int] = None
+        defer_reason: Optional[str] = None
         if code == "timeout_unknown_delivery": status, retry_at = "delivery_unknown", now
-        elif code in {"permanent_payload_error", "authentication_error"}: status, retry_at = "permanent_failed", now
+        elif code in {"permanent_payload_error", "authentication_error"}: status, retry_at = "failed", now
         elif code == "prepare_failed":
             with self._db() as db:
                 row = db.execute("SELECT attempt_context_generation, required_context_generation FROM outbound_messages WHERE message_id=?", (message["message_id"],)).fetchone()
             attempted_generation = int(row["attempt_context_generation"] or 0) if row else 0
             previous_required = int(row["required_context_generation"] or 0) if row else 0
             if previous_required and attempted_generation >= previous_required:
-                status, retry_at = "channel_backoff", now + 300000
+                status, retry_at, code = "retry_wait", now + 300000, "channel_prepare_failed"
             else:
-                status, retry_at = "waiting_for_context", now
+                status, retry_at, defer_reason = "deferred", now, "waiting_for_context"
                 required_generation = attempted_generation + 1
         elif code == "invalid_context_token": status, retry_at = "retry_wait", now + 300000
         elif code == "rate_limited": status, retry_at = "retry_wait", max(now + self.config.cooldown_ms, self.next_allowed_at(message["conversation_id"]))
@@ -374,10 +411,10 @@ class OutboundStore:
             status, retry_at = "retry_wait", now + delays[min(attempts - 1, len(delays) - 1)] + int((uuid.uuid4().int % 3500))
         with self._db() as db:
             db.execute("""UPDATE outbound_messages SET status=?, not_before=?, attempt_count=?, lease_expires_at=NULL,
-                required_context_generation=COALESCE(?, required_context_generation),
+                required_context_generation=COALESCE(?, required_context_generation), defer_reason=?,
                 delivery_unknown_at=CASE WHEN ?='delivery_unknown' THEN ? ELSE delivery_unknown_at END,
                 last_error_code=?, error_category=?, last_error_message=?, updated_at=? WHERE message_id=?""",
-                (status, retry_at, attempts, required_generation, status, now, code, code, detail[:500], now, message["message_id"]))
+                (status, retry_at, attempts, required_generation, defer_reason, status, now, code, code, detail[:500], now, message["message_id"]))
         return status
 
     def enqueue_cli_message(self, *, route_target: str, text: str) -> tuple[bool, list[str]]:
@@ -484,19 +521,19 @@ class OutboundScheduler:
     async def _process(self, message: Dict[str, Any]) -> None:
         payload = json.loads(message["payload_json"])
         if not await asyncio.to_thread(self.store.dependency_sent, message):
-            await asyncio.to_thread(self.store.transition, message["message_id"], "retry_wait", _now() + self.config.poll_ms, "waiting_for_dependency")
-            self._log_state(message, message["status"], "retry_wait", "waiting_for_dependency")
+            await asyncio.to_thread(self.store.transition, message["message_id"], "deferred", _now() + self.config.poll_ms, "waiting_for_dependency")
+            self._log_state(message, message["status"], "deferred", "waiting_for_dependency")
             return
         automatic = message["source"] in AUTOMATIC_SOURCES
         if automatic:
             ready, when, reason = await asyncio.to_thread(self.store.automatic_ready, message)
             if not ready:
-                await asyncio.to_thread(self.store.transition, message["message_id"], "waiting_for_idle", when, reason)
-                self._log_state(message, message["status"], "waiting_for_idle", reason)
+                await asyncio.to_thread(self.store.transition, message["message_id"], "deferred", when, reason)
+                self._log_state(message, message["status"], "deferred", reason)
                 return
-            if message["status"] != "preflight":
-                await asyncio.to_thread(self.store.transition, message["message_id"], "preflight", _now() + self.config.preflight_ms, "preflight")
-                self._log_state(message, message["status"], "preflight", "preflight")
+            if message["status"] != "deferred" or message.get("defer_reason") != "preflight":
+                await asyncio.to_thread(self.store.transition, message["message_id"], "deferred", _now() + self.config.preflight_ms, "preflight")
+                self._log_state(message, message["status"], "deferred", "preflight")
                 return
         if not await asyncio.to_thread(self.store.claim, message): return
         try:
@@ -505,8 +542,8 @@ class OutboundScheduler:
             if automatic:
                 ready, when, reason = await asyncio.to_thread(self.store.automatic_ready, message)
                 if not ready:
-                    await asyncio.to_thread(self.store.transition, message["message_id"], "waiting_for_idle", when, reason)
-                    self._log_state(message, "sending", "waiting_for_idle", reason)
+                    await asyncio.to_thread(self.store.transition, message["message_id"], "deferred", when, reason)
+                    self._log_state(message, "sending", "deferred", reason)
                     return
             if payload.get("kind") == "media":
                 result = await self.adapter.send_image_file(message["conversation_id"], payload["path"], metadata={"_outbound_message_id": message["message_id"]})
