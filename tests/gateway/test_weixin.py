@@ -420,6 +420,21 @@ class TestWeixinChunkDelivery:
         assert send_message_mock.await_count == 3
         assert sleep_mock.await_count == 2
 
+    @patch("gateway.platforms.weixin._send_message", new_callable=AsyncMock)
+    def test_queued_text_uses_durable_token_inside_send_gate(self, send_message_mock):
+        adapter = self._connected_adapter()
+        adapter._token_store.get = Mock(return_value="stale-cache-token")
+        adapter._outbound_store = Mock()
+        adapter._outbound_store.next_allowed_at.return_value = 0
+        adapter._outbound_store.context_token_for_attempt.return_value = "fresh-sqlite-token"
+
+        result = asyncio.run(adapter.send("wxid_test123", "queued", metadata={"_outbound_message_id": "queue-1"}))
+
+        assert result.success is True
+        adapter._outbound_store.context_token_for_attempt.assert_called_once_with("wxid_test123", "queue-1")
+        adapter._token_store.get.assert_not_called()
+        assert send_message_mock.await_args.kwargs["context_token"] == "fresh-sqlite-token"
+
     @patch("gateway.platforms.weixin.asyncio.sleep", new_callable=AsyncMock)
     @patch("gateway.platforms.weixin._send_message", new_callable=AsyncMock)
     def test_send_retries_failed_chunk_before_continuing(self, send_message_mock, sleep_mock):
