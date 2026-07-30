@@ -24,13 +24,20 @@ logger = logging.getLogger(__name__)
 
 AUTOMATIC_SOURCES = {"scheduled_report", "status_notification", "critical_alert"}
 TERMINAL = {"sent", "expired", "delivery_unknown", "permanent_failed", "cancelled"}
-OUTBOUND_SCHEMA_VERSION = 4
+OUTBOUND_SCHEMA_VERSION = 5
 REQUIRED_OUTBOUND_COLUMNS = {
     "message_id", "conversation_id", "message_type", "source", "priority",
     "payload_json", "depends_on_message_id", "status", "not_before", "expires_at",
     "attempt_count", "claimed_by", "claimed_at", "lease_expires_at", "sent_at",
     "last_attempt_at", "delivery_unknown_at", "last_error_code", "last_error_message",
-    "error_category", "created_at", "updated_at",
+    "error_category", "attempt_context_generation", "required_context_generation",
+    "created_at", "updated_at",
+}
+REQUIRED_STATE_COLUMNS = {
+    "conversation_id", "latest_context_token", "context_generation",
+    "context_token_updated_at", "last_sent_at", "next_allowed_at",
+    "last_user_activity_at", "pending_chat_count", "in_flight_message_id",
+    "lease_owner", "lease_expires_at", "updated_at",
 }
 legacy_conversation_id_fallback_total = 0
 
@@ -108,6 +115,7 @@ class OutboundStore:
         with self._db() as db:
             existing = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             columns = {row[1] for row in db.execute("PRAGMA table_info(outbound_messages)")} if "outbound_messages" in existing else set()
+            state_columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_send_state)")} if "conversation_send_state" in existing else set()
             version = db.execute("SELECT MAX(version) FROM hermes_schema_migrations").fetchone()[0] if "hermes_schema_migrations" in existing else 0
         missing = {"outbound_messages", "conversation_send_state", "hermes_schema_migrations"} - existing
         if missing:
@@ -115,6 +123,9 @@ class OutboundStore:
         missing_columns = REQUIRED_OUTBOUND_COLUMNS - columns
         if missing_columns:
             raise RuntimeError("outbound queue schema missing columns: " + ", ".join(sorted(missing_columns)))
+        missing_state_columns = REQUIRED_STATE_COLUMNS - state_columns
+        if missing_state_columns:
+            raise RuntimeError("outbound conversation state schema missing columns: " + ", ".join(sorted(missing_state_columns)))
         if int(version or 0) < OUTBOUND_SCHEMA_VERSION:
             raise RuntimeError(f"outbound queue schema version {version or 0} is below required {OUTBOUND_SCHEMA_VERSION}")
 
@@ -139,6 +150,9 @@ class OutboundStore:
             "delivery_unknown": "blocked",
             "retry_wait": "retryable",
             "preflight": "waiting_for_idle",
+            "waiting_for_context": "waiting_for_context",
+            "waiting_for_idle": "waiting_for_idle",
+            "channel_backoff": "channel_backoff",
         }.get(raw_status, raw_status)
         return {
             "message_id": row["message_id"],
@@ -186,11 +200,49 @@ class OutboundStore:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             self._state(db, conversation_id, now)
+            # An inbound iLink context token is a new authority epoch.  Keep
+            # the token and its generation in one transaction so a queued send
+            # can never combine a token from one epoch with another epoch's
+            # bookkeeping.
             db.execute("""UPDATE conversation_send_state SET last_user_activity_at=?,
                 latest_context_token=COALESCE(?, latest_context_token),
-                context_token_updated_at=CASE WHEN ? IS NULL THEN context_token_updated_at ELSE ? END,
-                updated_at=? WHERE conversation_id=?""", (now, token, token, now, now, conversation_id))
+                context_generation=CASE WHEN ? IS NULL OR ?='' THEN context_generation ELSE context_generation + 1 END,
+                context_token_updated_at=CASE WHEN ? IS NULL OR ?='' THEN context_token_updated_at ELSE ? END,
+                updated_at=? WHERE conversation_id=?""",
+                (now, token, token, token, token, token, now, now, conversation_id))
+            state = self._state_row(db, conversation_id)
+            generation = int(state["context_generation"] or 0) if state else 0
+            # A prepare failure is safe to retry only after a newer context
+            # snapshot exists; it must still pass the idle gate before send.
+            db.execute("""UPDATE outbound_messages
+                SET status='waiting_for_idle', not_before=?, updated_at=?
+                WHERE conversation_id=? AND status='waiting_for_context'
+                  AND COALESCE(required_context_generation, 0) <= ?""",
+                (now, now, conversation_id, generation))
             db.execute("COMMIT")
+
+    def context_token_for_attempt(self, conversation_id: str, message_id: str) -> Optional[str]:
+        """Read the latest token and record its generation for this send.
+
+        Called only after the adapter owns its send lock.  SQLite is the source
+        of truth for queued sends; the adapter's in-memory token cache is not.
+        """
+        conversation_id = self._conversation_id(conversation_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._state(db, conversation_id, _now())
+            row = self._state_row(db, conversation_id)
+            token = str(row["latest_context_token"] or "") or None
+            generation = int(row["context_generation"] or 0)
+            updated = db.execute("""UPDATE outbound_messages
+                SET attempt_context_generation=?, updated_at=?
+                WHERE message_id=? AND status='sending' AND claimed_by=?""",
+                (generation, _now(), message_id, self.owner)).rowcount
+            if not updated:
+                db.execute("ROLLBACK")
+                raise RuntimeError("outbound message is no longer owned by this sender")
+            db.execute("COMMIT")
+        return token
 
     def record_sent(self, conversation_id: str) -> None:
         conversation_id = self._conversation_id(conversation_id)
@@ -222,8 +274,11 @@ class OutboundStore:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE outbound_messages SET status='expired', updated_at=? WHERE status NOT IN ('sent','expired','delivery_unknown','permanent_failed','cancelled') AND expires_at IS NOT NULL AND expires_at <= ?", (now, now))
-            row = db.execute("""SELECT * FROM outbound_messages WHERE status IN ('queued','waiting_for_idle','preflight','retry_wait')
-                AND not_before <= ? ORDER BY priority DESC, created_at ASC LIMIT 1""", (now,)).fetchone()
+            row = db.execute("""SELECT m.* FROM outbound_messages AS m
+                LEFT JOIN conversation_send_state AS s ON s.conversation_id=m.conversation_id
+                WHERE m.status IN ('queued','waiting_for_idle','preflight','retry_wait','waiting_for_context')
+                  AND COALESCE(m.required_context_generation, 0) <= COALESCE(s.context_generation, 0)
+                  AND m.not_before <= ? ORDER BY m.priority DESC, m.created_at ASC LIMIT 1""", (now,)).fetchone()
             db.execute("COMMIT")
         if not row:
             return None
@@ -273,7 +328,10 @@ class OutboundStore:
                 WHERE conversation_id=? AND (lease_owner IS NULL OR lease_expires_at < ? OR lease_owner=?)""", (self.owner, now + self.config.lease_ms, message["message_id"], now, conversation_id, now, self.owner)).rowcount
             claimed = 0
             if lease:
-                claimed = db.execute("UPDATE outbound_messages SET status='sending', claimed_by=?, claimed_at=?, lease_expires_at=?, last_attempt_at=?, updated_at=? WHERE message_id=? AND status IN ('queued','preflight','retry_wait','waiting_for_idle')", (self.owner, now, now + self.config.lease_ms, now, now, message["message_id"])).rowcount
+                claimed = db.execute("""UPDATE outbound_messages SET status='sending', claimed_by=?, claimed_at=?, lease_expires_at=?, last_attempt_at=?, updated_at=?
+                    WHERE message_id=? AND status IN ('queued','preflight','retry_wait','waiting_for_idle','waiting_for_context')
+                      AND COALESCE(required_context_generation, 0) <= COALESCE((SELECT context_generation FROM conversation_send_state WHERE conversation_id=?), 0)""",
+                    (self.owner, now, now + self.config.lease_ms, now, now, message["message_id"], conversation_id)).rowcount
             db.execute("COMMIT")
         return bool(claimed)
 
@@ -294,17 +352,33 @@ class OutboundStore:
             db.execute("UPDATE conversation_send_state SET last_sent_at=?, next_allowed_at=?, updated_at=? WHERE conversation_id=?", (now, now + self.config.cooldown_ms, now, conversation_id))
             db.execute("COMMIT")
 
-    def failure(self, message: Dict[str, Any], code: str, detail: str) -> None:
+    def failure(self, message: Dict[str, Any], code: str, detail: str) -> str:
         now = _now(); attempts = int(message["attempt_count"]) + 1
+        required_generation: Optional[int] = None
         if code == "timeout_unknown_delivery": status, retry_at = "delivery_unknown", now
         elif code in {"permanent_payload_error", "authentication_error"}: status, retry_at = "permanent_failed", now
+        elif code == "prepare_failed":
+            with self._db() as db:
+                row = db.execute("SELECT attempt_context_generation, required_context_generation FROM outbound_messages WHERE message_id=?", (message["message_id"],)).fetchone()
+            attempted_generation = int(row["attempt_context_generation"] or 0) if row else 0
+            previous_required = int(row["required_context_generation"] or 0) if row else 0
+            if previous_required and attempted_generation >= previous_required:
+                status, retry_at = "channel_backoff", now + 300000
+            else:
+                status, retry_at = "waiting_for_context", now
+                required_generation = attempted_generation + 1
         elif code == "invalid_context_token": status, retry_at = "retry_wait", now + 300000
         elif code == "rate_limited": status, retry_at = "retry_wait", max(now + self.config.cooldown_ms, self.next_allowed_at(message["conversation_id"]))
         else:
             delays = [35000, 60000, 120000, 300000, 900000]
             status, retry_at = "retry_wait", now + delays[min(attempts - 1, len(delays) - 1)] + int((uuid.uuid4().int % 3500))
         with self._db() as db:
-            db.execute("UPDATE outbound_messages SET status=?, not_before=?, attempt_count=?, lease_expires_at=NULL, delivery_unknown_at=CASE WHEN ?='delivery_unknown' THEN ? ELSE delivery_unknown_at END, last_error_code=?, error_category=?, last_error_message=?, updated_at=? WHERE message_id=?", (status, retry_at, attempts, status, now, code, code, detail[:500], now, message["message_id"]))
+            db.execute("""UPDATE outbound_messages SET status=?, not_before=?, attempt_count=?, lease_expires_at=NULL,
+                required_context_generation=COALESCE(?, required_context_generation),
+                delivery_unknown_at=CASE WHEN ?='delivery_unknown' THEN ? ELSE delivery_unknown_at END,
+                last_error_code=?, error_category=?, last_error_message=?, updated_at=? WHERE message_id=?""",
+                (status, retry_at, attempts, required_generation, status, now, code, code, detail[:500], now, message["message_id"]))
+        return status
 
     def enqueue_cli_message(self, *, route_target: str, text: str) -> tuple[bool, list[str]]:
         """Accept a CLI Weixin message into the resident gateway queue.
@@ -332,13 +406,19 @@ class OutboundStore:
                 if not self._state_row(db, conversation_id):
                     db.execute("ROLLBACK")
                     return False, []
-                db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, depends_on_message_id, status, not_before, created_at, updated_at)
-                    VALUES (?, ?, 'scheduled_report_text', 'scheduled_report', 20, ?, NULL, 'queued', ?, ?, ?)""",
-                    (message_id, conversation_id, json.dumps({"kind": "text", "text": body}), now, now, now))
+                state = self._state_row(db, conversation_id)
+                generation = int(state["context_generation"] or 0) if state else 0
+                # A normal queued message may use the current snapshot.  The
+                # requirement fence is set only when no snapshot exists (or
+                # later by a definite prepare failure).
+                required_generation = None if state and state["latest_context_token"] else generation + 1
+                db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, depends_on_message_id, status, not_before, required_context_generation, created_at, updated_at)
+                    VALUES (?, ?, 'scheduled_report_text', 'scheduled_report', 20, ?, NULL, 'queued', ?, ?, ?, ?)""",
+                    (message_id, conversation_id, json.dumps({"kind": "text", "text": body}), now, required_generation, now, now))
                 if media_path:
-                    db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, depends_on_message_id, status, not_before, created_at, updated_at)
-                        VALUES (?, ?, 'scheduled_report_media', 'scheduled_report', 20, ?, ?, 'queued', ?, ?, ?)""",
-                        (message_ids[1], conversation_id, json.dumps({"kind": "media", "path": media_path, "depends_on": message_id}), message_id, now, now, now))
+                    db.execute("""INSERT INTO outbound_messages (message_id, conversation_id, message_type, source, priority, payload_json, depends_on_message_id, status, not_before, required_context_generation, created_at, updated_at)
+                        VALUES (?, ?, 'scheduled_report_media', 'scheduled_report', 20, ?, ?, 'queued', ?, ?, ?, ?)""",
+                        (message_ids[1], conversation_id, json.dumps({"kind": "media", "path": media_path, "depends_on": message_id}), message_id, now, required_generation, now, now))
                 db.execute("COMMIT")
             except Exception:
                 if db.in_transaction:
@@ -349,7 +429,8 @@ class OutboundStore:
 
 def classify_send_error(error: Exception) -> str:
     detail = str(error).lower()
-    if "rate limit" in detail or "errcode=-2" in detail or "errcode -2" in detail: return "rate_limited"
+    if "prepare failed" in detail: return "prepare_failed"
+    if "rate limit" in detail or "frequency limit" in detail: return "rate_limited"
     if "context_token" in detail or "session expired" in detail or "stale session" in detail: return "invalid_context_token"
     if "timeout" in detail or "timed out" in detail: return "timeout_unknown_delivery"
     if "auth" in detail or "unauthor" in detail or "forbidden" in detail: return "authentication_error"
@@ -360,7 +441,10 @@ def classify_send_error(error: Exception) -> str:
 
 class OutboundScheduler:
     def __init__(self, adapter: Any, config: OutboundConfig):
-        self.adapter, self.config, self.store = adapter, config, OutboundStore(config)
+        self.adapter, self.config = adapter, config
+        # The adapter and scheduler must share one owner identity: the adapter
+        # binds the actual context generation after acquiring its send gate.
+        self.store = getattr(adapter, "_outbound_store", None) or OutboundStore(config)
         self._stop = asyncio.Event()
 
     async def start(self) -> None:
@@ -424,19 +508,16 @@ class OutboundScheduler:
                     await asyncio.to_thread(self.store.transition, message["message_id"], "waiting_for_idle", when, reason)
                     self._log_state(message, "sending", "waiting_for_idle", reason)
                     return
-            token = self.adapter._token_store.get(self.adapter._account_id, message["conversation_id"])
-            if not token:
-                raise RuntimeError("missing context_token")
             if payload.get("kind") == "media":
-                result = await self.adapter.send_image_file(message["conversation_id"], payload["path"])
+                result = await self.adapter.send_image_file(message["conversation_id"], payload["path"], metadata={"_outbound_message_id": message["message_id"]})
             else:
-                result = await self.adapter.send(message["conversation_id"], payload["text"])
+                result = await self.adapter.send(message["conversation_id"], payload["text"], metadata={"_outbound_message_id": message["message_id"]})
             if not result.success: raise RuntimeError(result.error or "iLink send failed")
             await asyncio.to_thread(self.store.success, message)
             self._log_state(message, "sending", "sent", "iLink_success")
         except Exception as exc:
             code = classify_send_error(exc)
-            await asyncio.to_thread(self.store.failure, message, code, str(exc))
-            self._log_state(message, "sending", "delivery_unknown" if code == "timeout_unknown_delivery" else "retry_wait" if code not in {"permanent_payload_error", "authentication_error"} else "permanent_failed", code, int(message["attempt_count"]) + 1)
+            status = await asyncio.to_thread(self.store.failure, message, code, str(exc))
+            self._log_state(message, "sending", status, code, int(message["attempt_count"]) + 1)
         finally:
             await asyncio.to_thread(self.store.release, message)

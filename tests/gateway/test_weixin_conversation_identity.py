@@ -7,8 +7,8 @@ from gateway.conversation_identity import canonical_conversation_id
 from gateway.outbound_queue import OutboundConfig, OutboundStore
 
 SCHEMA = """
-CREATE TABLE conversation_send_state (conversation_id TEXT PRIMARY KEY, latest_context_token TEXT, context_token_updated_at INTEGER, last_sent_at INTEGER, next_allowed_at INTEGER, last_user_activity_at INTEGER, pending_chat_count INTEGER NOT NULL DEFAULT 0, in_flight_message_id TEXT, lease_owner TEXT, lease_expires_at INTEGER, updated_at INTEGER NOT NULL);
-CREATE TABLE outbound_messages (id INTEGER PRIMARY KEY, message_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL, message_type TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, not_before INTEGER NOT NULL, expires_at INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0, claimed_by TEXT, claimed_at INTEGER, sent_at INTEGER, last_error_code TEXT, last_error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE conversation_send_state (conversation_id TEXT PRIMARY KEY, latest_context_token TEXT, context_generation INTEGER NOT NULL DEFAULT 0, context_token_updated_at INTEGER, last_sent_at INTEGER, next_allowed_at INTEGER, last_user_activity_at INTEGER, pending_chat_count INTEGER NOT NULL DEFAULT 0, in_flight_message_id TEXT, lease_owner TEXT, lease_expires_at INTEGER, updated_at INTEGER NOT NULL);
+CREATE TABLE outbound_messages (id INTEGER PRIMARY KEY, message_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL, message_type TEXT NOT NULL, source TEXT NOT NULL, priority INTEGER NOT NULL, payload_json TEXT NOT NULL, depends_on_message_id TEXT, status TEXT NOT NULL, not_before INTEGER NOT NULL, expires_at INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0, claimed_by TEXT, claimed_at INTEGER, lease_expires_at INTEGER, sent_at INTEGER, last_attempt_at INTEGER, delivery_unknown_at INTEGER, last_error_code TEXT, last_error_message TEXT, error_category TEXT, attempt_context_generation INTEGER, required_context_generation INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 """
 
 
@@ -24,7 +24,7 @@ class WeixinConversationIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "queue.sqlite"
             db = sqlite3.connect(db_path); db.executescript(SCHEMA)
-            db.execute("INSERT INTO conversation_send_state (conversation_id, pending_chat_count, updated_at) VALUES ('test-id', 0, 1)")
+            db.execute("INSERT INTO conversation_send_state (conversation_id, latest_context_token, context_generation, pending_chat_count, updated_at) VALUES ('test-id', 'token', 1, 0, 1)")
             db.commit(); db.close()
             store = OutboundStore(OutboundConfig(db_path, 1000, 0, 0, 1000, 100))
             accepted, message_ids = store.enqueue_cli_message(route_target="weixin:test-id", text="report")

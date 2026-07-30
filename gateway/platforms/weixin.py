@@ -1793,6 +1793,7 @@ class WeixinAdapter(BasePlatformAdapter):
         chunk: str,
         context_token: Optional[str],
         client_id: str,
+        outbound_message_id: Optional[str] = None,
     ) -> None:
         """Send a single text chunk with per-chunk retry and backoff.
 
@@ -1817,6 +1818,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     chunk=chunk,
                     context_token=context_token,
                     client_id=client_id,
+                    outbound_message_id=outbound_message_id,
                 )
                 return
 
@@ -1827,11 +1829,21 @@ class WeixinAdapter(BasePlatformAdapter):
         chunk: str,
         context_token: Optional[str],
         client_id: str,
+        outbound_message_id: Optional[str] = None,
     ) -> None:
         """One iLink text call. Retry and tokenless fallback belong to the queue."""
         if self._rate_limit_cooldown_remaining() > 0:
             raise self._rate_limit_error()
-        # Always re-read immediately before the actual sendmessage call.
+        # Queued sends read SQLite only after owning the send gate.  This also
+        # records the exact generation that reaches iLink.
+        if outbound_message_id:
+            if not self._outbound_store:
+                raise RuntimeError("queued outbound send requires outbound store")
+            context_token = self._outbound_store.context_token_for_attempt(chat_id, outbound_message_id)
+        elif context_token is None:
+            # Interactive replies retain the adapter cache, but only read it
+            # inside the gate to avoid a stale pre-gate token.
+            context_token = self._token_store.get(self._account_id, chat_id)
         if not context_token:
             raise RuntimeError("missing context_token")
         resp = await _send_message(self._send_session, base_url=self._base_url, token=self._token,
@@ -1855,7 +1867,10 @@ class WeixinAdapter(BasePlatformAdapter):
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
-        context_token = self._token_store.get(self._account_id, chat_id)
+        outbound_message_id = str((metadata or {}).get("_outbound_message_id") or "") or None
+        # Scheduled queue sends load their token inside the send gate from the
+        # durable conversation state, never from _token_store.
+        context_token = None
         last_message_id: Optional[str] = None
 
         # Extract MEDIA: tags and bare local file paths before text delivery.
@@ -1904,6 +1919,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     chunk=chunk,
                     context_token=context_token,
                     client_id=client_id,
+                    outbound_message_id=outbound_message_id,
                 )
                 last_message_id = client_id
                 if idx < len(chunks) - 1 and self._send_chunk_delay_seconds > 0:
@@ -2038,11 +2054,11 @@ class WeixinAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> SendResult:
-        del file_name, reply_to, metadata, kwargs
+        del file_name, reply_to, kwargs
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(chat_id, file_path, caption or "")
+            message_id = await self._send_file(chat_id, file_path, caption or "", outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None)
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_document failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2059,7 +2075,7 @@ class WeixinAdapter(BasePlatformAdapter):
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(chat_id, video_path, caption or "")
+            message_id = await self._send_file(chat_id, video_path, caption or "", outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None)
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_video failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2086,6 +2102,7 @@ class WeixinAdapter(BasePlatformAdapter):
                 audio_path,
                 fallback_caption,
                 force_file_attachment=True,
+                outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None,
             )
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
@@ -2117,6 +2134,7 @@ class WeixinAdapter(BasePlatformAdapter):
         path: str,
         caption: str,
         force_file_attachment: bool = False,
+        outbound_message_id: Optional[str] = None,
     ) -> str:
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         assert self._send_session is not None and self._token is not None
@@ -2178,7 +2196,7 @@ class WeixinAdapter(BasePlatformAdapter):
         last_message_id = None
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-            await self._send_text_chunk(chat_id=chat_id, chunk=self.format_message(caption), context_token=None, client_id=last_message_id)
+            await self._send_text_chunk(chat_id=chat_id, chunk=self.format_message(caption), context_token=None, client_id=last_message_id, outbound_message_id=outbound_message_id)
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
         await self._send_media_payload(chat_id, last_message_id, {
@@ -2190,10 +2208,10 @@ class WeixinAdapter(BasePlatformAdapter):
                     "message_state": MSG_STATE_FINISH,
                     "item_list": [media_item],
                 }
-            })
+            }, outbound_message_id=outbound_message_id)
         return last_message_id
 
-    async def _send_media_payload(self, chat_id: str, client_id: str, payload: Dict[str, Any]) -> None:
+    async def _send_media_payload(self, chat_id: str, client_id: str, payload: Dict[str, Any], *, outbound_message_id: Optional[str] = None) -> None:
         """Send exactly one media message under the same no-sleep gate as text."""
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         while True:
@@ -2204,7 +2222,12 @@ class WeixinAdapter(BasePlatformAdapter):
             async with self._send_text_gate:
                 if self._outbound_store and self._outbound_store.next_allowed_at(chat_id) > int(time.time() * 1000):
                     continue
-                context_token = self._token_store.get(self._account_id, chat_id)
+                if outbound_message_id:
+                    if not self._outbound_store:
+                        raise RuntimeError("queued outbound send requires outbound store")
+                    context_token = self._outbound_store.context_token_for_attempt(chat_id, outbound_message_id)
+                else:
+                    context_token = self._token_store.get(self._account_id, chat_id)
                 if not context_token:
                     raise RuntimeError("missing context_token")
                 payload = dict(payload)
@@ -2213,7 +2236,8 @@ class WeixinAdapter(BasePlatformAdapter):
                 response = await _api_post(self._send_session, base_url=self._base_url, endpoint=EP_SEND_MESSAGE,
                     payload=payload, token=self._token, timeout_ms=API_TIMEOUT_MS)
                 if response and isinstance(response, dict) and (response.get("ret") not in {None, 0} or response.get("errcode") not in {None, 0}):
-                    raise RuntimeError(f"iLink sendmessage error: ret={response.get('ret')} errcode={response.get('errcode')}")
+                    errmsg = response.get("errmsg") or response.get("msg") or "unknown error"
+                    raise RuntimeError(f"iLink sendmessage error: ret={response.get('ret')} errcode={response.get('errcode')} errmsg={errmsg}")
                 if self._outbound_store:
                     self._outbound_store.record_sent(chat_id)
                 return
