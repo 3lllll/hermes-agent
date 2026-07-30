@@ -117,6 +117,11 @@ def test_invalid_context_token_waits_for_a_new_generation():
             adapter = Adapter(); adapter._outbound_store = store; adapter.failure = "context_token expired"; scheduler = OutboundScheduler(adapter, cfg)
             await scheduler._process(store.candidate()); await scheduler._process(store.candidate())
             db = sqlite3.connect(path); assert db.execute("SELECT status,defer_reason,required_context_generation FROM outbound_messages WHERE message_id='report'").fetchone() == ("deferred", "waiting_for_context", 2); db.close()
+            assert store.candidate() is None
+            store.context.record_inbound("test", "token-2")
+            await scheduler._process(store.candidate()); await scheduler._process(store.candidate())
+            db = sqlite3.connect(path); assert db.execute("SELECT status,defer_reason,required_context_generation FROM outbound_messages WHERE message_id='report'").fetchone() == ("deferred", "waiting_for_context", 3); db.close()
+            assert store.candidate() is None
     asyncio.run(run())
 
 

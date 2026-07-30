@@ -407,14 +407,22 @@ class OutboundStore:
         defer_reason: Optional[str] = None
         if code == "timeout_unknown_delivery": status, retry_at = "delivery_unknown", now
         elif code in {"permanent_payload_error", "authentication_error"}: status, retry_at = "failed", now
-        elif code in {"prepare_failed", "invalid_context_token"}:
+        elif code == "invalid_context_token":
+            with self._db() as db:
+                row = db.execute("SELECT attempt_context_generation FROM outbound_messages WHERE message_id=?", (message["message_id"],)).fetchone()
+            attempted_generation = int(row["attempt_context_generation"] or 0) if row else 0
+            # iLink cannot refresh a contact context proactively. Never retry
+            # the same known-invalid token after a timer: wait for another
+            # inbound context generation (or let the message expire).
+            status, retry_at, defer_reason = "deferred", now, "waiting_for_context"
+            required_generation = attempted_generation + 1
+        elif code == "prepare_failed":
             with self._db() as db:
                 row = db.execute("SELECT attempt_context_generation, required_context_generation FROM outbound_messages WHERE message_id=?", (message["message_id"],)).fetchone()
             attempted_generation = int(row["attempt_context_generation"] or 0) if row else 0
             previous_required = int(row["required_context_generation"] or 0) if row else 0
             if previous_required and attempted_generation >= previous_required:
-                terminal_code = "channel_prepare_failed" if code == "prepare_failed" else "invalid_context_token_after_refresh"
-                status, retry_at, code = "retry_wait", now + 300000, terminal_code
+                status, retry_at, code = "retry_wait", now + 300000, "channel_prepare_failed"
             else:
                 status, retry_at, defer_reason = "deferred", now, "waiting_for_context"
                 required_generation = attempted_generation + 1
