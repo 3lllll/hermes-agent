@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -320,13 +321,25 @@ class OutboundStore:
         message["conversation_id"] = self._conversation_id(message["conversation_id"])
         return message
 
-    def dependency_sent(self, message: Dict[str, Any]) -> bool:
+    def dependency_state(self, message: Dict[str, Any]) -> tuple[str, Optional[str]]:
         dependency = message.get("depends_on_message_id") or json.loads(message["payload_json"]).get("depends_on")
         if not dependency:
-            return True
+            return "ready", None
         with self._db() as db:
             row = db.execute("SELECT status FROM outbound_messages WHERE message_id=?", (dependency,)).fetchone()
-        return bool(row and row[0] == "sent")
+        if row and row[0] == "sent":
+            return "ready", None
+        if row and row[0] in TERMINAL:
+            return "terminal_dependency_failure", str(row[0])
+        return "waiting", None
+
+    def cancel(self, message: Dict[str, Any], reason: str) -> None:
+        now = _now()
+        with self._db() as db:
+            db.execute("""UPDATE outbound_messages SET status='cancelled', defer_reason=NULL,
+                lease_expires_at=NULL, last_error_code=?, error_category=?, last_error_message=?, updated_at=?
+                WHERE message_id=? AND status NOT IN ('sent','expired','delivery_unknown','failed','permanent_failed','cancelled')""",
+                (reason, reason, reason, now, message["message_id"]))
 
     def automatic_ready(self, message: Dict[str, Any]) -> tuple[bool, int, str]:
         now = _now()
@@ -394,13 +407,14 @@ class OutboundStore:
         defer_reason: Optional[str] = None
         if code == "timeout_unknown_delivery": status, retry_at = "delivery_unknown", now
         elif code in {"permanent_payload_error", "authentication_error"}: status, retry_at = "failed", now
-        elif code == "prepare_failed":
+        elif code in {"prepare_failed", "invalid_context_token"}:
             with self._db() as db:
                 row = db.execute("SELECT attempt_context_generation, required_context_generation FROM outbound_messages WHERE message_id=?", (message["message_id"],)).fetchone()
             attempted_generation = int(row["attempt_context_generation"] or 0) if row else 0
             previous_required = int(row["required_context_generation"] or 0) if row else 0
             if previous_required and attempted_generation >= previous_required:
-                status, retry_at, code = "retry_wait", now + 300000, "channel_prepare_failed"
+                terminal_code = "channel_prepare_failed" if code == "prepare_failed" else "invalid_context_token_after_refresh"
+                status, retry_at, code = "retry_wait", now + 300000, terminal_code
             else:
                 status, retry_at, defer_reason = "deferred", now, "waiting_for_context"
                 required_generation = attempted_generation + 1
@@ -466,7 +480,7 @@ class OutboundStore:
 
 def classify_send_error(error: Exception) -> str:
     detail = str(error).lower()
-    if "prepare failed" in detail: return "prepare_failed"
+    if re.search(r"\bret\s*=\s*-2\b.*\berrmsg\s*=\s*prepare failed\b", detail): return "prepare_failed"
     if "rate limit" in detail or "frequency limit" in detail: return "rate_limited"
     if "context_token" in detail or "session expired" in detail or "stale session" in detail: return "invalid_context_token"
     if "timeout" in detail or "timed out" in detail: return "timeout_unknown_delivery"
@@ -520,7 +534,13 @@ class OutboundScheduler:
 
     async def _process(self, message: Dict[str, Any]) -> None:
         payload = json.loads(message["payload_json"])
-        if not await asyncio.to_thread(self.store.dependency_sent, message):
+        dependency_state, dependency_detail = await asyncio.to_thread(self.store.dependency_state, message)
+        if dependency_state == "terminal_dependency_failure":
+            reason = f"dependency_{dependency_detail or 'failed'}"
+            await asyncio.to_thread(self.store.cancel, message, reason)
+            self._log_state(message, message["status"], "cancelled", reason)
+            return
+        if dependency_state == "waiting":
             await asyncio.to_thread(self.store.transition, message["message_id"], "deferred", _now() + self.config.poll_ms, "waiting_for_dependency")
             self._log_state(message, message["status"], "deferred", "waiting_for_dependency")
             return
