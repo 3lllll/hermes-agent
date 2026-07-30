@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from gateway.outbound_queue import OutboundConfig, OutboundScheduler, OutboundStore
+from gateway.outbound_queue import OutboundConfig, OutboundScheduler, OutboundStore, classify_send_error
 from gateway.platforms.weixin import send_weixin_direct
 
 
@@ -107,6 +107,34 @@ def test_prepare_failure_waits_for_new_context_then_retries():
             await scheduler._process(store.candidate()); await scheduler._process(store.candidate())
             db = sqlite3.connect(path); assert db.execute("SELECT status,last_error_code FROM outbound_messages WHERE message_id='report'").fetchone() == ("retry_wait", "channel_prepare_failed"); db.close()
     asyncio.run(run())
+
+
+def test_invalid_context_token_waits_for_a_new_generation():
+    async def run():
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.db"; db = sqlite3.connect(path); db.executescript(SCHEMA); db.close()
+            cfg = config(path); store = OutboundStore(cfg); store.context.record_inbound("test", "token-1"); add(path, "report", {"kind": "text", "text": "hello"})
+            adapter = Adapter(); adapter._outbound_store = store; adapter.failure = "context_token expired"; scheduler = OutboundScheduler(adapter, cfg)
+            await scheduler._process(store.candidate()); await scheduler._process(store.candidate())
+            db = sqlite3.connect(path); assert db.execute("SELECT status,defer_reason,required_context_generation FROM outbound_messages WHERE message_id='report'").fetchone() == ("deferred", "waiting_for_context", 2); db.close()
+    asyncio.run(run())
+
+
+def test_terminal_parent_cancels_media_dependency_without_polling():
+    async def run():
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.db"; db = sqlite3.connect(path); db.executescript(SCHEMA); db.close()
+            cfg = config(path); store = OutboundStore(cfg); store.context.record_inbound("test", "token"); add(path, "text", {"kind": "text", "text": "hello"}); add(path, "image", {"kind": "media", "path": "/tmp/image.png"}, depends="text")
+            db = sqlite3.connect(path); db.execute("UPDATE outbound_messages SET status='failed' WHERE message_id='text'"); db.commit(); db.close()
+            adapter = Adapter(); adapter._outbound_store = store; scheduler = OutboundScheduler(adapter, cfg)
+            await scheduler._process(store.candidate())
+            db = sqlite3.connect(path); assert db.execute("SELECT status,last_error_code FROM outbound_messages WHERE message_id='image'").fetchone() == ("cancelled", "dependency_failed"); db.close()
+    asyncio.run(run())
+
+
+def test_prepare_failed_classification_requires_explicit_ilink_response():
+    assert classify_send_error(RuntimeError("prepare failed")) == "unknown_error"
+    assert classify_send_error(RuntimeError("iLink sendmessage error: ret=-2 errcode=None errmsg=prepare failed")) == "prepare_failed"
 
 
 def test_token_refresh_while_waiting_for_send_gate_uses_new_generation():
