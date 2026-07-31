@@ -163,8 +163,8 @@ class OutboundStore:
         now, attempts = _now(), int(message["attempt_count"] or 0) + 1; generation = self._attempt_generations.pop(message["message_id"], 0)
         if code in {"invalid_context_token", "missing_context"}: status, retry, required = "waiting_for_context", now, generation + 1
         elif code == "timeout_unknown_delivery": status, retry, required = "delivery_unknown", now, None
-        elif code in {"permanent_payload_error", "authentication_error"}: status, retry, required = "failed", now, None
-        elif attempts >= len(RETRY_DELAYS): status, retry, required = "failed", now, None
+        elif code in {"permanent_payload_error", "authentication_error", "unknown_error"}: status, retry, required = "failed", now, None
+        elif attempts > len(RETRY_DELAYS): status, retry, required = "failed", now, None
         else: status, retry, required = "retry_wait", now + RETRY_DELAYS[attempts - 1], None
         with self._db() as db: db.execute("UPDATE outbound_messages SET status=?,not_before=?,attempt_count=?,required_context_generation=COALESCE(?,required_context_generation),defer_reason=?,claimed_by=NULL,lease_expires_at=NULL,delivery_unknown_at=CASE WHEN ?='delivery_unknown' THEN ? ELSE delivery_unknown_at END,last_error_code=?,last_error_message=?,updated_at=? WHERE message_id=?", (status, retry, attempts, required, "waiting_for_context" if status == "waiting_for_context" else None, status, now, code, detail[:500], now, message["message_id"]))
         return status
@@ -178,7 +178,8 @@ def classify_send_error(error: Exception) -> str:
     if "timeout" in detail or "timed out" in detail: return "timeout_unknown_delivery"
     if "auth" in detail or "unauthor" in detail or "forbidden" in detail: return "authentication_error"
     if "payload" in detail or ("media" in detail and ("missing" in detail or "invalid" in detail)): return "permanent_payload_error"
-    return "network_error" if "connection" in detail or "network" in detail or "rate limit" in detail else "network_error"
+    if "connection" in detail or "network" in detail or "rate limit" in detail: return "network_error"
+    return "unknown_error"
 
 
 class OutboundScheduler:
