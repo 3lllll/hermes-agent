@@ -18,8 +18,3 @@ def canonical_conversation_id(*, channel: str, conversation_id: object | None = 
             raise ValueError("WeChat conversation id is empty")
         raise ValueError("conversation id is empty")
     return value
-
-
-def legacy_weixin_conversation_id(conversation_id: str) -> str:
-    """The one legacy lookup form. Never use this for new writes."""
-    return f"weixin:{canonical_conversation_id(channel='weixin', conversation_id=conversation_id)}"

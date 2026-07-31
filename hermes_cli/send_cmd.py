@@ -40,72 +40,15 @@ _SUCCESS_EXIT = 0
 
 
 def _emit_weixin_queue_result(*, target: str, message: str, json_mode: bool, quiet: bool) -> int:
-    """Queue Weixin through the resident gateway; never create another adapter."""
-    from gateway.conversation_identity import canonical_conversation_id
-    from gateway.outbound_queue import OutboundConfig, OutboundStore
-
-    conversation_id = ""
-    try:
-        conversation_id = canonical_conversation_id(channel="weixin", target=target)
-        config = OutboundConfig.from_env()
-        if not config:
-            raise RuntimeError("Weixin outbound queue is not configured")
-        store = OutboundStore(config)
-        store.verify_schema()
-        accepted, message_ids = store.enqueue_cli_message(route_target=target, text=message)
-    except Exception as exc:
-        accepted, message_ids = False, []
-        error_category, detail = "configuration_missing", str(exc)
-    else:
-        error_category, detail = "missing_conversation_state", "missing conversation state"
-
-    payload = {
-        "ok": bool(accepted),
-        "status": "accepted" if accepted else "blocked",
-        "error_category": None if accepted else error_category,
-        "conversation_id": hashlib.sha256(conversation_id.encode()).hexdigest()[:12] if conversation_id else None,
-        "accepted": bool(accepted),
-        "message_ids": message_ids,
-    }
-    if not accepted:
-        payload["error"] = detail
+    """Reject direct Weixin sends; only the gateway queue may deliver them."""
+    del target, message
+    payload = {"ok": False, "status": "blocked", "error_category": "direct_send_disabled", "error": "Use the resident Hermes gateway outbound queue."}
     if json_mode:
         print(json.dumps(payload))
     elif not quiet:
-        print("accepted" if accepted else f"hermes send: {error_category}", file=sys.stdout if accepted else sys.stderr)
-    return _SUCCESS_EXIT if accepted else _FAILURE_EXIT
+        print("hermes send: direct_send_disabled", file=sys.stderr)
+    return _FAILURE_EXIT
 
-
-def _emit_weixin_status_result(*, message_id: str, json_mode: bool, quiet: bool) -> int:
-    """Read a durable Weixin outbound state without creating an adapter."""
-    from gateway.outbound_queue import OutboundConfig, OutboundStore
-
-    try:
-        config = OutboundConfig.from_env()
-        if not config:
-            raise RuntimeError("Weixin outbound queue is not configured")
-        store = OutboundStore(config)
-        store.verify_schema()
-        payload = store.delivery_status(message_id)
-        if payload is None:
-            payload = {
-                "ok": False, "message_id": message_id, "status": "blocked",
-                "error_category": "message_not_found", "accepted_at": None,
-                "sending_at": None, "delivered_at": None,
-            }
-        else:
-            payload["ok"] = True
-    except Exception as exc:
-        payload = {
-            "ok": False, "message_id": message_id, "status": "blocked",
-            "error_category": "status_unavailable", "error": str(exc),
-            "accepted_at": None, "sending_at": None, "delivered_at": None,
-        }
-    if json_mode:
-        print(json.dumps(payload))
-    elif not quiet:
-        print(payload["status"] if payload["ok"] else f"hermes send-status: {payload['error_category']}")
-    return _SUCCESS_EXIT if payload["ok"] else _FAILURE_EXIT
 
 
 def _read_message_body(
@@ -445,20 +388,6 @@ def cmd_send(args: argparse.Namespace) -> None:
     sys.exit(exit_code)
 
 
-def cmd_send_status(args: argparse.Namespace) -> None:
-    """Query a Weixin queue message's durable delivery state."""
-    _load_hermes_env()
-    message_id = str(getattr(args, "message_id", "") or "").strip()
-    if not message_id:
-        print("hermes send-status: --message-id is required", file=sys.stderr)
-        sys.exit(_USAGE_EXIT)
-    sys.exit(_emit_weixin_status_result(
-        message_id=message_id,
-        json_mode=getattr(args, "json", False),
-        quiet=getattr(args, "quiet", False),
-    ))
-
-
 def register_send_subparser(subparsers) -> argparse.ArgumentParser:
     """Create the ``send`` subparser and return it.
 
@@ -562,17 +491,4 @@ def register_send_subparser(subparsers) -> argparse.ArgumentParser:
     return parser
 
 
-def register_send_status_subparser(subparsers) -> argparse.ArgumentParser:
-    """Create the read-only ``send-status`` parser."""
-    parser = subparsers.add_parser(
-        "send-status",
-        help="Read a Hermes Weixin outbound message status.",
-    )
-    parser.add_argument("--message-id", required=True, help="Hermes outbound message ID")
-    parser.add_argument("--json", action="store_true", default=False, help="Emit JSON")
-    parser.add_argument("-q", "--quiet", action="store_true", default=False)
-    parser.set_defaults(func=cmd_send_status)
-    return parser
-
-
-__all__ = ["cmd_send", "cmd_send_status", "register_send_subparser", "register_send_status_subparser"]
+__all__ = ["cmd_send", "register_send_subparser"]
