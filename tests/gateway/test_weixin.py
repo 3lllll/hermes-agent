@@ -437,6 +437,30 @@ class TestWeixinChunkDelivery:
 
     @patch("gateway.platforms.weixin.asyncio.sleep", new_callable=AsyncMock)
     @patch("gateway.platforms.weixin._send_message", new_callable=AsyncMock)
+    def test_queued_nonautomatic_text_bypasses_automatic_cooldown(self, send_message_mock, sleep_mock):
+        adapter = self._connected_adapter()
+        adapter._outbound_store = Mock()
+        adapter._outbound_store.context_token_for_attempt.return_value = "fresh-sqlite-token"
+        adapter._outbound_store.next_allowed_at.return_value = int(weixin.time.time() * 1000) + 35_000
+        adapter._automatic_send_next_allowed_at["weixin:wxid_test123"] = int(weixin.time.time() * 1000) + 35_000
+
+        result = asyncio.run(adapter.send("wxid_test123", "chat reply", metadata={"_outbound_message_id": "chat-1"}))
+
+        assert result.success is True
+        adapter._outbound_store.next_allowed_at.assert_not_called()
+        sleep_mock.assert_not_awaited()
+        send_message_mock.assert_awaited_once()
+
+    def test_automatic_pacing_is_process_local(self):
+        adapter = self._connected_adapter()
+        adapter._outbound_config = Mock(cooldown_ms=35_000)
+
+        with patch("gateway.platforms.weixin.time.time", return_value=10):
+            adapter._record_automatic_send_pacing("weixin:wxid_test123")
+            assert adapter._automatic_send_delay_ms("weixin:wxid_test123") == 35_000
+
+    @patch("gateway.platforms.weixin.asyncio.sleep", new_callable=AsyncMock)
+    @patch("gateway.platforms.weixin._send_message", new_callable=AsyncMock)
     def test_send_retries_failed_chunk_before_continuing(self, send_message_mock, sleep_mock):
         adapter = self._connected_adapter()
         adapter.MAX_MESSAGE_LENGTH = 12

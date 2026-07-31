@@ -1198,6 +1198,10 @@ class WeixinAdapter(BasePlatformAdapter):
             extra.get("send_chunk_delay_seconds") or os.getenv("WEIXIN_SEND_CHUNK_DELAY_SECONDS", "1.5")
         )
         self._send_text_gate = asyncio.Lock()
+        # This is intentionally process-local.  It spaces chunks belonging to
+        # an automatic queued report without changing durable delivery state or
+        # delaying an interactive reply.
+        self._automatic_send_next_allowed_at: Dict[str, int] = {}
         # Persistent queue state is optional only for an explicit rollout
         # disable. Invalid settings fail construction rather than silently
         # reverting to a second sender.
@@ -1786,18 +1790,19 @@ class WeixinAdapter(BasePlatformAdapter):
         context_token: Optional[str],
         client_id: str,
         outbound_message_id: Optional[str] = None,
+        outbound_automatic: bool = False,
     ) -> None:
         """Send one text chunk; queue-owned retries require a context token."""
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
+        automatic = bool(outbound_message_id and outbound_automatic)
         # The wait is intentionally outside the send gate.  A report must
         # never hold the channel lock for 35 seconds and block a chat reply.
         while True:
-            if self._outbound_store:
-                delay_ms = self._outbound_store.next_allowed_at(chat_id) - int(time.time() * 1000)
-                if delay_ms > 0:
-                    await asyncio.sleep(delay_ms / 1000)
+            delay_ms = self._automatic_send_delay_ms(chat_id) if automatic else 0
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000)
             async with self._send_text_gate:
-                if self._outbound_store and self._outbound_store.next_allowed_at(chat_id) > int(time.time() * 1000):
+                if automatic and self._automatic_send_delay_ms(chat_id) > 0:
                     continue
                 await self._send_text_chunk_locked(
                     chat_id=chat_id,
@@ -1806,7 +1811,16 @@ class WeixinAdapter(BasePlatformAdapter):
                     client_id=client_id,
                     outbound_message_id=outbound_message_id,
                 )
+                if automatic:
+                    self._record_automatic_send_pacing(chat_id)
                 return
+
+    def _automatic_send_delay_ms(self, chat_id: str) -> int:
+        return max(0, self._automatic_send_next_allowed_at.get(chat_id, 0) - int(time.time() * 1000))
+
+    def _record_automatic_send_pacing(self, chat_id: str) -> None:
+        cooldown_ms = self._outbound_config.cooldown_ms if self._outbound_config else 0
+        self._automatic_send_next_allowed_at[chat_id] = int(time.time() * 1000) + cooldown_ms
 
     async def _send_text_chunk_locked(
         self,
@@ -1831,9 +1845,6 @@ class WeixinAdapter(BasePlatformAdapter):
                 errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
                 raise RuntimeError(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}")
         self._reset_rate_limit_circuit()
-        if self._outbound_store:
-            self._outbound_store.record_sent(chat_id)
-
     def _context_token_for_send(
         self,
         chat_id: str,
@@ -1863,6 +1874,7 @@ class WeixinAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Not connected")
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         outbound_message_id = str((metadata or {}).get("_outbound_message_id") or "") or None
+        outbound_automatic = bool(outbound_message_id and (metadata or {}).get("_outbound_automatic"))
         # Scheduled queue sends load their token inside the send gate from the
         # durable conversation state, never from _token_store.
         context_token = None
@@ -1915,6 +1927,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     context_token=context_token,
                     client_id=client_id,
                     outbound_message_id=outbound_message_id,
+                    outbound_automatic=outbound_automatic,
                 )
                 last_message_id = client_id
                 if idx < len(chunks) - 1 and self._send_chunk_delay_seconds > 0:
@@ -2053,7 +2066,7 @@ class WeixinAdapter(BasePlatformAdapter):
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(chat_id, file_path, caption or "", outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None)
+            message_id = await self._send_file(chat_id, file_path, caption or "", outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None, outbound_automatic=bool((metadata or {}).get("_outbound_automatic")))
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_document failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2070,7 +2083,7 @@ class WeixinAdapter(BasePlatformAdapter):
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(chat_id, video_path, caption or "", outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None)
+            message_id = await self._send_file(chat_id, video_path, caption or "", outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None, outbound_automatic=bool((metadata or {}).get("_outbound_automatic")))
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_video failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2098,6 +2111,7 @@ class WeixinAdapter(BasePlatformAdapter):
                 fallback_caption,
                 force_file_attachment=True,
                 outbound_message_id=str((metadata or {}).get("_outbound_message_id") or "") or None,
+                outbound_automatic=bool((metadata or {}).get("_outbound_automatic")),
             )
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
@@ -2130,6 +2144,7 @@ class WeixinAdapter(BasePlatformAdapter):
         caption: str,
         force_file_attachment: bool = False,
         outbound_message_id: Optional[str] = None,
+        outbound_automatic: bool = False,
     ) -> str:
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         assert self._send_session is not None and self._token is not None
@@ -2191,7 +2206,7 @@ class WeixinAdapter(BasePlatformAdapter):
         last_message_id = None
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-            await self._send_text_chunk(chat_id=chat_id, chunk=self.format_message(caption), context_token=None, client_id=last_message_id, outbound_message_id=outbound_message_id)
+            await self._send_text_chunk(chat_id=chat_id, chunk=self.format_message(caption), context_token=None, client_id=last_message_id, outbound_message_id=outbound_message_id, outbound_automatic=outbound_automatic)
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
         await self._send_media_payload(chat_id, last_message_id, {
@@ -2203,19 +2218,19 @@ class WeixinAdapter(BasePlatformAdapter):
                     "message_state": MSG_STATE_FINISH,
                     "item_list": [media_item],
                 }
-            }, outbound_message_id=outbound_message_id)
+            }, outbound_message_id=outbound_message_id, outbound_automatic=outbound_automatic)
         return last_message_id
 
-    async def _send_media_payload(self, chat_id: str, client_id: str, payload: Dict[str, Any], *, outbound_message_id: Optional[str] = None) -> None:
+    async def _send_media_payload(self, chat_id: str, client_id: str, payload: Dict[str, Any], *, outbound_message_id: Optional[str] = None, outbound_automatic: bool = False) -> None:
         """Send exactly one media message under the same no-sleep gate as text."""
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
+        automatic = bool(outbound_message_id and outbound_automatic)
         while True:
-            if self._outbound_store:
-                delay_ms = self._outbound_store.next_allowed_at(chat_id) - int(time.time() * 1000)
-                if delay_ms > 0:
-                    await asyncio.sleep(delay_ms / 1000)
+            delay_ms = self._automatic_send_delay_ms(chat_id) if automatic else 0
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000)
             async with self._send_text_gate:
-                if self._outbound_store and self._outbound_store.next_allowed_at(chat_id) > int(time.time() * 1000):
+                if automatic and self._automatic_send_delay_ms(chat_id) > 0:
                     continue
                 context_token = self._context_token_for_send(chat_id, outbound_message_id)
                 if not context_token:
@@ -2228,8 +2243,8 @@ class WeixinAdapter(BasePlatformAdapter):
                 if response and isinstance(response, dict) and (response.get("ret") not in {None, 0} or response.get("errcode") not in {None, 0}):
                     errmsg = response.get("errmsg") or response.get("msg") or "unknown error"
                     raise RuntimeError(f"iLink sendmessage error: ret={response.get('ret')} errcode={response.get('errcode')} errmsg={errmsg}")
-                if self._outbound_store:
-                    self._outbound_store.record_sent(chat_id)
+                if automatic:
+                    self._record_automatic_send_pacing(chat_id)
                 return
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):

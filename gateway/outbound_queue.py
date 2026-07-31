@@ -17,7 +17,9 @@ from gateway.conversation_identity import canonical_conversation_id
 
 logger = logging.getLogger(__name__)
 TERMINAL = {"sent", "expired", "delivery_unknown", "failed"}
-AUTOMATIC_SOURCES = {"scheduled_report", "status_notification", "critical_alert"}
+# Only scheduled reports yield to a conversation and observe report cooldown.
+# Alerts and status notifications remain immediately deliverable.
+AUTOMATIC_SOURCES = {"scheduled_report"}
 OUTBOUND_SCHEMA_VERSION = 7
 REQUIRED_OUTBOUND_COLUMNS = {"message_id", "conversation_id", "message_type", "source", "priority", "payload_json", "depends_on_message_id", "status", "not_before", "expires_at", "defer_reason", "attempt_count", "required_context_generation", "claimed_by", "claimed_at", "lease_expires_at", "sent_at", "delivery_unknown_at", "last_error_code", "last_error_message", "created_at", "updated_at"}
 REQUIRED_STATE_COLUMNS = {"conversation_id", "latest_context_token", "context_generation", "last_user_activity_at", "last_sent_at", "next_allowed_at", "lease_owner", "lease_expires_at", "in_flight_message_id", "updated_at"}
@@ -107,13 +109,6 @@ class OutboundStore:
         if not snapshot or not snapshot.token: return None
         self._attempt_generations[message_id] = snapshot.generation
         return snapshot.token
-    def record_sent(self, conversation_id: str) -> None:
-        now = _now()
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE"); self._state(db, conversation_id, now); db.execute("UPDATE conversation_send_state SET last_sent_at=?,next_allowed_at=?,updated_at=? WHERE conversation_id=?", (now, now + self.config.cooldown_ms, now, self._id(conversation_id))); db.execute("COMMIT")
-    def next_allowed_at(self, conversation_id: str) -> int:
-        with self._db() as db: row = db.execute("SELECT next_allowed_at FROM conversation_send_state WHERE conversation_id=?", (self._id(conversation_id),)).fetchone()
-        return int(row[0] or 0) if row else 0
     def recover(self) -> None:
         now = _now()
         with self._db() as db:
@@ -157,6 +152,16 @@ class OutboundStore:
         now = _now()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE"); db.execute("UPDATE outbound_messages SET status='sent',sent_at=?,claimed_by=NULL,lease_expires_at=NULL,defer_reason=NULL,last_error_code=NULL,last_error_message=NULL,updated_at=? WHERE message_id=?", (now, now, message["message_id"])); self._state(db, message["conversation_id"], now); db.execute("UPDATE conversation_send_state SET last_sent_at=?,next_allowed_at=?,updated_at=? WHERE conversation_id=?", (now, now + self.config.cooldown_ms, now, self._id(message["conversation_id"]))); db.execute("COMMIT")
+    def delivery_unknown(self, message: Dict[str, Any], detail: str) -> None:
+        """Fence an accepted iLink send whose final SQLite commit failed.
+
+        Once iLink has accepted a message, retrying or marking it failed can
+        contradict what the recipient has already received.  Keep it terminal
+        and require an operator decision instead.
+        """
+        now = _now()
+        with self._db() as db:
+            db.execute("UPDATE outbound_messages SET status='delivery_unknown',delivery_unknown_at=?,claimed_by=NULL,lease_expires_at=NULL,last_error_code='post_send_persistence_failed',last_error_message=?,updated_at=? WHERE message_id=? AND status='sending'", (now, detail[:500], now, message["message_id"]))
     def failure(self, message: Dict[str, Any], code: str, detail: str) -> str:
         now, attempts = _now(), int(message["attempt_count"] or 0) + 1; generation = self._attempt_generations.pop(message["message_id"], 0)
         if code in {"invalid_context_token", "missing_context"}: status, retry, required = "waiting_for_context", now, generation + 1
@@ -206,8 +211,16 @@ class OutboundScheduler:
                 ready, when, reason = await asyncio.to_thread(self.store.automatic_ready, message)
                 if not ready: await asyncio.to_thread(self.store.defer, message["message_id"], when, reason); return
             payload = json.loads(message["payload_json"])
-            result = await (self.adapter.send_image_file(message["conversation_id"], payload["path"], metadata={"_outbound_message_id": message["message_id"]}) if payload.get("kind") == "media" else self.adapter.send(message["conversation_id"], payload["text"], metadata={"_outbound_message_id": message["message_id"]}))
+            metadata = {"_outbound_message_id": message["message_id"], "_outbound_automatic": message["source"] in AUTOMATIC_SOURCES}
+            result = await (self.adapter.send_image_file(message["conversation_id"], payload["path"], metadata=metadata) if payload.get("kind") == "media" else self.adapter.send(message["conversation_id"], payload["text"], metadata=metadata))
             if not result.success: raise RuntimeError(result.error or "iLink send failed")
-            await asyncio.to_thread(self.store.success, message)
+            try:
+                await asyncio.to_thread(self.store.success, message)
+            except Exception as exc:
+                logger.exception("[weixin] final outbound persistence failed after iLink accepted message_id=%s", message["message_id"])
+                try:
+                    await asyncio.to_thread(self.store.delivery_unknown, message, str(exc))
+                except Exception:
+                    logger.exception("[weixin] could not fence accepted message_id=%s as delivery_unknown", message["message_id"])
         except Exception as exc: await asyncio.to_thread(self.store.failure, message, classify_send_error(exc), str(exc))
         finally: await asyncio.to_thread(self.store.release, message)
