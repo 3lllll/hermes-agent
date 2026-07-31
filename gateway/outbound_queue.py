@@ -10,7 +10,6 @@ import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -26,7 +25,6 @@ RETRY_DELAYS = (35_000, 60_000, 120_000, 300_000, 900_000)
 
 
 def _now() -> int: return int(time.time() * 1000)
-def _hash(value: str) -> str: return sha256(value.encode()).hexdigest()[:12]
 def _number(name: str, default: int, minimum: int, maximum: int) -> int:
     try: value = int(os.getenv(name, str(default)))
     except ValueError as exc: raise RuntimeError(f"{name} must be an integer") from exc

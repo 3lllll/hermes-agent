@@ -465,8 +465,6 @@ class TestWeixinChunkDelivery:
     @patch("gateway.platforms.weixin._send_message", new_callable=AsyncMock)
     def test_repeated_rate_limits_open_circuit_for_followup_sends(self, send_message_mock, sleep_mock):
         adapter = self._connected_adapter()
-        adapter._send_chunk_retries = 3
-        adapter._send_chunk_retry_delay_seconds = 0
         adapter._rate_limit_circuit_threshold = 2
         adapter._rate_limit_circuit_window_seconds = 60
         adapter._rate_limit_circuit_open_seconds = 60
@@ -518,8 +516,6 @@ class TestWeixinChunkDelivery:
 
     def test_concurrent_rate_limited_sends_are_serialized_by_gate(self):
         adapter = self._connected_adapter()
-        adapter._send_chunk_retries = 3
-        adapter._send_chunk_retry_delay_seconds = 0
         adapter._rate_limit_circuit_threshold = 1
         adapter._rate_limit_circuit_open_seconds = 60
         active = 0

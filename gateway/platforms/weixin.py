@@ -115,7 +115,6 @@ MEDIA_VIDEO = 2
 MEDIA_FILE = 3
 MEDIA_VOICE = 4
 
-_LIVE_ADAPTERS: Dict[str, Any] = {}
 
 
 def _make_ssl_connector() -> Optional["aiohttp.TCPConnector"]:
@@ -1198,13 +1197,6 @@ class WeixinAdapter(BasePlatformAdapter):
         self._send_chunk_delay_seconds = float(
             extra.get("send_chunk_delay_seconds") or os.getenv("WEIXIN_SEND_CHUNK_DELAY_SECONDS", "1.5")
         )
-        self._send_chunk_retries = int(
-            extra.get("send_chunk_retries") or os.getenv("WEIXIN_SEND_CHUNK_RETRIES", "4")
-        )
-        self._send_chunk_retry_delay_seconds = float(
-            extra.get("send_chunk_retry_delay_seconds")
-            or os.getenv("WEIXIN_SEND_CHUNK_RETRY_DELAY_SECONDS", "1.0")
-        )
         self._send_text_gate = asyncio.Lock()
         # Persistent queue state is optional only for an explicit rollout
         # disable. Invalid settings fail construction rather than silently
@@ -1341,7 +1333,6 @@ class WeixinAdapter(BasePlatformAdapter):
             self._outbound_scheduler = OutboundScheduler(self, self._outbound_config)
             self._outbound_task = asyncio.create_task(self._outbound_scheduler.run(), name="weixin-outbound")
         self._mark_connected()
-        _LIVE_ADAPTERS[self._token] = self
         logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
         if self._group_policy != "disabled":
             logger.warning(
@@ -1357,7 +1348,6 @@ class WeixinAdapter(BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
-        _LIVE_ADAPTERS.pop(self._token, None)
         self._running = False
         if self._outbound_scheduler:
             self._outbound_scheduler.stop()
@@ -1797,13 +1787,7 @@ class WeixinAdapter(BasePlatformAdapter):
         client_id: str,
         outbound_message_id: Optional[str] = None,
     ) -> None:
-        """Send a single text chunk with per-chunk retry and backoff.
-
-        On session-expired errors (errcode -14), automatically retries
-        *without* ``context_token`` — iLink accepts tokenless sends as a
-        degraded fallback, which keeps cron-initiated push messages working
-        even when no user message has refreshed the session recently.
-        """
+        """Send one text chunk; queue-owned retries require a context token."""
         chat_id = canonical_conversation_id(channel="weixin", conversation_id=chat_id)
         # The wait is intentionally outside the send gate.  A report must
         # never hold the channel lock for 35 seconds and block a chat reply.
