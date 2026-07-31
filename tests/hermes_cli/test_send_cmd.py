@@ -30,14 +30,6 @@ def _parse(argv):
     return parser.parse_args(["send", *argv])
 
 
-def _parse_status(argv):
-    import argparse
-
-    parser = argparse.ArgumentParser(prog="hermes")
-    subparsers = parser.add_subparsers(dest="command")
-    send_cmd.register_send_status_subparser(subparsers)
-    return parser.parse_args(["send-status", *argv])
-
 
 class _FakeTool:
     """Replacement for ``tools.send_message_tool.send_message_tool``."""
@@ -136,10 +128,12 @@ def test_json_mode_emits_payload(fake_tool, capsys):
     assert payload.get("message_id") == "m123"
 
 
-def test_send_status_parser_wires_read_only_command():
-    args = _parse_status(["--message-id", "msg-1", "--json"])
-    assert args.func is send_cmd.cmd_send_status
-    assert args.message_id == "msg-1"
+def test_weixin_direct_send_is_rejected(capsys):
+    args = _parse(["--to", "weixin:test", "hello"])
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(args)
+    assert exc.value.code == 1
+    assert "direct_send_disabled" in capsys.readouterr().err
 
 
 def test_quiet_suppresses_stdout(fake_tool, capsys):
